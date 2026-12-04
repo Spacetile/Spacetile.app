@@ -4,7 +4,7 @@ import SwiftUI
 
 /// First-run guide: why Spacetile needs Accessibility and a button that asks for it, with the EULA
 /// agreed to by going on from there, the macOS settings it relies on, whose shortcuts to start from,
-/// then the few worth learning first. Shown on first launch, whenever Accessibility is missing and
+/// a suggested arrangement of the windows already open, then the few shortcuts worth learning first. Shown on first launch, whenever Accessibility is missing and
 /// when the EULA has changed; Settings › Permissions brings it back.
 final class Welcome {
     static let seenKey = "welcomeSeen"
@@ -23,6 +23,12 @@ final class Welcome {
         }
         return window
     }()
+
+    /// Set once tiling starts, for the suggested-arrangement page.
+    var manager: WindowManager? {
+        get { model.manager }
+        set { model.manager = newValue }
+    }
 
     init(settings: @escaping () -> SpacetileCore.Settings, saveKeys: @escaping ([String: String]) -> Void) {
         model = WelcomeModel(settings: settings)
@@ -45,7 +51,8 @@ final class Welcome {
     /// SwiftUI like the mini-map snapshot.
     func snapshot(page: String, to path: String) {
         model.refresh()
-        model.page = ["permission": .permission, "macOS": .macOS, "presets": .presets, "keys": .keys][page] ?? .permission
+        model.page = ["permission": .permission, "macOS": .macOS, "presets": .presets, "suggest": .suggest, "keys": .keys][page] ?? .permission
+        if model.page == .suggest { model.suggest() }
         let renderer = ImageRenderer(content: WelcomeView(model: model)
             .background(Color(nsColor: .windowBackgroundColor))
             .environment(\.colorScheme, NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light))
@@ -62,7 +69,20 @@ final class Welcome {
 }
 
 @Observable final class WelcomeModel {
-    enum Page { case permission, macOS, presets, keys }
+    enum Page { case permission, macOS, presets, suggest, keys }
+
+    /// The suggested arrangement as the page shows it: each Desktop's groups and app names.
+    struct Suggestion {
+        struct Line: Identifiable {
+            let id: Int
+            let title: String
+            let apps: String
+            let stacked: Bool
+        }
+
+        let lines: [Line]
+        let profile: Profile
+    }
 
     var page = Page.permission
     var trusted = AXIsProcessTrusted()
@@ -73,6 +93,10 @@ final class Welcome {
     var saveKeys: ([String: String]) -> Void = { _ in }
     /// The shortcuts chosen on the presets page; nil is Spacetile's own.
     var preset: KeyPreset?
+    var manager: WindowManager?
+    var suggestion: Suggestion?
+    /// The suggestion was applied, so the page offers Undo.
+    var appliedSuggestion = false
     /// Only a choice made on the page changes shortcuts, so passing through the guide again keeps
     /// ones the user recorded.
     var chosePreset = false
@@ -105,6 +129,40 @@ final class Welcome {
     }
 
     func keys(for commands: [String]) -> String? { settings().shortcutText(commands) }
+
+    /// Works out the suggestion for the windows open now.
+    func suggest() {
+        appliedSuggestion = false
+        suggestion = manager?.suggestion().map { desktops, profile in
+            Suggestion(lines: desktops.map { desktop in
+                Suggestion.Line(id: desktop.number, title: desktop.groups.map(\.title).joined(separator: ", "),
+                                apps: desktop.apps.map(Self.appName).joined(separator: ", "), stacked: desktop.mode == .stack)
+            }, profile: profile)
+        }
+    }
+
+    /// Leaves the presets page for the suggestion, or straight for the shortcuts when there's
+    /// nothing to suggest (no windows open, or tiling hasn't started).
+    func afterPresets() {
+        suggest()
+        page = suggestion == nil ? .keys : .suggest
+    }
+
+    func useSuggestion() {
+        guard let suggestion, let manager else { return }
+        manager.applySuggestion(suggestion.profile)
+        appliedSuggestion = true
+    }
+
+    func undoSuggestion() {
+        manager?.undoSuggestion()
+        appliedSuggestion = false
+    }
+
+    private static func appName(_ bundleID: String) -> String {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+            .map { FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: "") } ?? bundleID
+    }
 }
 
 struct WelcomeView: View {
@@ -116,6 +174,7 @@ struct WelcomeView: View {
             case .permission: permission
             case .macOS: macOS
             case .presets: presets
+            case .suggest: suggest
             case .keys: keys
             }
         }
@@ -191,7 +250,7 @@ struct WelcomeView: View {
             footer {
                 Button("Continue") {
                     model.applyPreset()
-                    model.page = .keys
+                    model.afterPresets()
                 }
                 .keyboardShortcut(.defaultAction)
             }
@@ -220,6 +279,43 @@ struct WelcomeView: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+
+    /// The windows already open, grouped by type onto Desktops: one click arranges and saves them.
+    private var suggest: some View {
+        Group {
+            heading("Arrange the windows you have open", symbol: "rectangle.3.group")
+            Text("Spacetile can put your open apps on Desktops by type and tile each Desktop, then save that as a profile to apply again. It looks only at which apps are open, never at what's in their windows.")
+                .foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(model.suggestion?.lines ?? []) { line in
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Text("Desktop \(line.id)").font(.headline).frame(width: 84, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(line.title + (line.stacked ? " · stacked" : ""))
+                                Text(line.apps).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quinary, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+            if model.appliedSuggestion, let name = model.suggestion?.profile.name {
+                Label("Arranged, and saved as the profile “\(name)”.", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            }
+            footer {
+                if model.appliedSuggestion {
+                    Button("Undo") { model.undoSuggestion() }
+                    Button("Continue") { model.page = .keys }.keyboardShortcut(.defaultAction)
+                } else {
+                    Button("Not Now") { model.page = .keys }
+                    Button("Use This") { model.useSuggestion() }.keyboardShortcut(.defaultAction)
+                }
+            }
+        }
     }
 
     private var keys: some View {
@@ -261,7 +357,7 @@ struct WelcomeView: View {
     /// EULA is agreed to, as skipping it would leave Spacetile waiting.
     private func footer<Next: View>(@ViewBuilder next: () -> Next) -> some View {
         HStack {
-            if model.page != .keys, model.page != .permission || model.eulaAccepted {
+            if model.page != .keys, model.page != .suggest, model.page != .permission || model.eulaAccepted {
                 Button("Skip") { model.close() }
                     .help(model.trusted ? "Close this guide" : "Close this guide; Spacetile starts as soon as Accessibility is on")
             }

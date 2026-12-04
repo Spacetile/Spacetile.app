@@ -536,7 +536,9 @@ enum DockPresence {
     /// Saves a profile, numbering each app's windows in reading order first.
     func update(_ profile: Profile, action: String = "Change Profile") {
         let before = profiles.first { $0.name == profile.name }
-        guard attempt("save “\(profile.name)”", { try ProfileStore.save(profile.renumbered()) }) else { return refresh() }
+        let (renumbered, mapping) = profile.renumberedWithMapping()
+        guard attempt("save “\(profile.name)”", { try ProfileStore.save(renumbered) }) else { return refresh() }
+        ProfileHints.follow(from: profile.name, to: profile.name, mapping: mapping)
         undoable(action) { model in
             if let before { model.update(before, action: action) } else { model.trash(profile) }
         }
@@ -594,7 +596,9 @@ enum DockPresence {
         let sameFile = { (try? oldFile.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier).map { $0 as AnyObject }
             .flatMap { old in (try? ProfileStore.file(of: renamed).resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier).map { old.isEqual($0) } } == true }
         let before = sameFile()
-        guard attempt("rename “\(profile.name)”", { try ProfileStore.save(renamed.renumbered()) }) else { return }
+        let (renumbered, mapping) = renamed.renumberedWithMapping()
+        guard attempt("rename “\(profile.name)”", { try ProfileStore.save(renumbered) }) else { return }
+        ProfileHints.follow(from: profile.name, to: name, mapping: mapping)
         if !before { trashFile(of: profile) }
         manager.profilesChanged(ProfileStore.all, renamed: (profile.name, name))
         for chord in chords(for: "load \(profile.name)") { settings.keys[chord] = "load \(name)" }
@@ -633,6 +637,7 @@ enum DockPresence {
 
     private func trashFile(of profile: Profile) {
         attempt("move “\(profile.name)” to the Trash") { try FileManager.default.trashItem(at: ProfileStore.file(of: profile), resultingItemURL: nil) }
+        ProfileHints.remove(profile.name)
     }
 
     var runningApps: [String] {

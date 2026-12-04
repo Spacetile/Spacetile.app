@@ -103,6 +103,7 @@ public struct KeyAction: Identifiable, Sendable {
         ("Spacetile", "square.grid.2x2", [
             .symbol("pause", "Pause or resume tiling", "pause.circle"),
             .symbol("settings", "Open Settings", "gearshape"),
+            .symbol("wrong", "Something looks wrong", "exclamationmark.bubble"),
             .symbol("toggle spacing", "Toggle spacing", "rectangle.grid.2x2"),
             .symbol("toggle border", "Toggle active border", "square.dashed"),
             .symbol("toggle dim", "Toggle dimming", "circle.lefthalf.filled"),
@@ -123,10 +124,13 @@ public struct KeyAction: Identifiable, Sendable {
             if words[0] == "space" { return "Switch to Space \(number)" }
             if words[0] == "send" { return "Send to Space \(number)" }
         }
+        if words.count >= 3, words[0] == "send", words[1] == "tab", let number = Int(words[2]) {
+            return "Send tab to Space \(number)" + (words.count == 4 ? " and follow" : "")
+        }
         return command
     }
 
     public static var listedCommands: Set<String> {
-        Set(sections.flatMap { $0.actions.map(\.command) } + (1...10).flatMap { ["space \($0)", "send \($0)"] })
+        Set(sections.flatMap { $0.actions.map(\.command) } + (1...10).flatMap { ["space \($0)", "send \($0)", "send tab \($0)"] })
     }
 }

@@ -22,16 +22,42 @@ struct AXWindow {
     var bundleID: String { NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? appName }
     var title: String { element.value(of: kAXTitleAttribute) ?? "" }
 
-    /// Standard, resizable, visible windows are the only ones worth tiling;
-    /// dialogs, sheets, palettes and minimised windows are left alone.
-    var isTileable: Bool {
-        var settable: DarwinBoolean = false
-        AXUIElementIsAttributeSettable(element, kAXSizeAttribute as CFString, &settable)
-        return element.value(of: kAXRoleAttribute) == kAXWindowRole as String
+    /// Standard, visible windows are the only ones laid out; dialogs, sheets, palettes and minimised
+    /// windows are left alone. `WindowKind.classify` then decides between tiling and floating.
+    var isLaidOut: Bool {
+        element.value(of: kAXRoleAttribute) == kAXWindowRole as String
             && element.value(of: kAXSubroleAttribute) == kAXStandardWindowSubrole as String
             && element.value(of: kAXMinimizedAttribute) != true
             && element.value(of: "AXFullScreen") != true
-            && settable.boolValue
+    }
+
+    /// The buttons and settable attributes that tell a document window from a panel or popup.
+    var traits: WindowTraits {
+        func settable(_ attribute: String) -> Bool {
+            var value: DarwinBoolean = false
+            AXUIElementIsAttributeSettable(element, attribute as CFString, &value)
+            return value.boolValue
+        }
+        let zoom: AXUIElement? = element.value(of: kAXZoomButtonAttribute)
+        let title: AXUIElement? = element.value(of: "AXTitleUIElement")
+        return WindowTraits(bundleID: bundleID,
+                            hasCloseButton: (element.value(of: kAXCloseButtonAttribute) as AXUIElement?) != nil,
+                            hasFullScreenButton: (element.value(of: kAXFullScreenButtonAttribute) as AXUIElement?) != nil,
+                            canZoom: zoom.map { $0.value(of: kAXEnabledAttribute) as Bool? ?? true } ?? false,
+                            resizable: settable(kAXSizeAttribute), movable: settable(kAXPositionAttribute),
+                            hasTitleElement: title != nil)
+    }
+
+    /// The window has more than one native tab: AppKit adds a tab group to the window while it does.
+    var hasTabs: Bool {
+        let children: [AXUIElement] = element.value(of: kAXChildrenAttribute) ?? []
+        return children.contains { $0.value(of: kAXRoleAttribute) == kAXTabGroupRole as String }
+    }
+
+    /// The document the window shows, as a path, where the app reports one.
+    var document: String? {
+        guard let url: String = element.value(of: kAXDocumentAttribute) else { return nil }
+        return URL(string: url)?.path(percentEncoded: false) ?? url
     }
 
     var frame: CGRect? {
@@ -72,6 +98,24 @@ extension AXUIElement {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(self, attribute as CFString, &value) == .success else { return nil }
         return value as? T
+    }
+
+    /// The app's menu item `matches` picks, searching each menu of its menu bar one level deep, as
+    /// Move Tab to New Window sits in the Window or Tab menu.
+    static func menuItem(of pid: pid_t, matching matches: (_ identifier: String?, _ title: String?) -> Bool) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        guard let bar: AXUIElement = app.value(of: kAXMenuBarAttribute) else { return nil }
+        let titles: [AXUIElement] = bar.value(of: kAXChildrenAttribute) ?? []
+        for title in titles {
+            let menus: [AXUIElement] = title.value(of: kAXChildrenAttribute) ?? []
+            for menu in menus {
+                let items: [AXUIElement] = menu.value(of: kAXChildrenAttribute) ?? []
+                if let item = items.first(where: { matches($0.value(of: kAXIdentifierAttribute), $0.value(of: kAXTitleAttribute)) }) {
+                    return item
+                }
+            }
+        }
+        return nil
     }
 
     /// The windows of an app on the current Space.

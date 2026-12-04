@@ -101,12 +101,18 @@ extension LayoutSnapshot {
 extension Profile {
     /// Numbers each app's windows in reading order (Spaces in order, then tiles, floating, others),
     /// so choosing Chrome in two slots means its first and second windows.
-    public func renumbered() -> Profile {
+    public func renumbered() -> Profile { renumberedWithMapping().profile }
+
+    /// `renumbered()`, and each old ref's new one, so what's kept per ref (`WindowHint`s) follows.
+    public func renumberedWithMapping() -> (profile: Profile, mapping: [WindowRef: WindowRef]) {
         var counts: [String: Int] = [:]
+        var mapping: [WindowRef: WindowRef] = [:]
         func number(_ refs: [WindowRef]) -> [WindowRef] {
             refs.map { ref in
                 defer { counts[ref.app, default: 0] += 1 }
-                return WindowRef(app: ref.app, index: counts[ref.app, default: 0])
+                let new = WindowRef(app: ref.app, index: counts[ref.app, default: 0])
+                mapping[ref] = new
+                return new
             }
         }
         func walk(_ node: LayoutSnapshot) -> LayoutSnapshot {
@@ -125,7 +131,7 @@ extension Profile {
             space.others = number(space.others)
             return space
         }
-        return copy
+        return (copy, mapping)
     }
 }
 

@@ -16,10 +16,10 @@ final class MiniMap {
 
     init(manager: WindowManager, licence: Licence, captureLayout: @escaping () -> Void, editProfiles: @escaping () -> Void,
          openSettings: @escaping () -> Void, openLicence: @escaping () -> Void, showWelcome: @escaping () -> Void, openSpaces: @escaping () -> Void,
-         checkForUpdates: @escaping () -> Void) {
+         checkForUpdates: @escaping () -> Void, floatApp: @escaping (String) -> Void) {
         model = MiniMapModel(manager: manager, licence: licence, captureLayout: captureLayout, editProfiles: editProfiles,
                              openSettings: openSettings, openLicence: openLicence, showWelcome: showWelcome, openSpaces: openSpaces,
-                             checkForUpdates: checkForUpdates)
+                             checkForUpdates: checkForUpdates, floatApp: floatApp)
         hosting = NSHostingView(rootView: MiniMapView(model: model) {})
         hosting.rootView = MiniMapView(model: model) { [weak self] in self?.close() }
         panel.contentView = MenuBarPanel.glass(around: hosting)
@@ -84,6 +84,8 @@ final class MiniMap {
     var configError: String?
     /// Accessibility was turned off while running: tiling is paused until it's back.
     var accessibilityLost = false
+    /// The app holding Secure Input, which holds up ⌥ shortcuts, while one is.
+    var secureInput: SecureInputWatch.Hold?
     var profiles: [Profile] = []
     var profileProblems: [ProfileStore.Problem] = []
     let manager: WindowManager
@@ -96,11 +98,14 @@ final class MiniMap {
     let showWelcome: () -> Void
     let openSpaces: () -> Void
     let checkForUpdates: () -> Void
+    /// Adds an Always float rule for an app, and floats its windows Spacetile stopped retiling.
+    let floatApp: (String) -> Void
 
     init(manager: WindowManager, licence: Licence, captureLayout: @escaping () -> Void, editProfiles: @escaping () -> Void,
          openSettings: @escaping () -> Void, openLicence: @escaping () -> Void, showWelcome: @escaping () -> Void,
-         openSpaces: @escaping () -> Void, checkForUpdates: @escaping () -> Void) {
+         openSpaces: @escaping () -> Void, checkForUpdates: @escaping () -> Void, floatApp: @escaping (String) -> Void) {
         self.manager = manager
+        self.floatApp = floatApp
         self.licence = licence
         self.captureLayout = captureLayout
         self.editProfiles = editProfiles
@@ -454,6 +459,16 @@ private struct MiniMapHeader: View {
                     EmptyView()
                 }
             }
+            if let hold = model.secureInput {
+                MenuRowLabel(title: SecureInputNotice.status(holder: hold.app), symbol: "lock.fill", shortcut: nil, tint: .orange, trailing: nil)
+                    .help(SecureInputNotice.message(holder: hold.app))
+                    .padding(.horizontal, -8)
+            }
+            ForEach(model.manager.appsNotRetiled, id: \.self) { app in
+                MenuRow(title: "Always Float \(app)", symbol: "macwindow.on.rectangle", tint: .orange) { run({ model.floatApp(app) }, close) }
+                    .help("\(app) keeps moving its window back, so Spacetile stopped retiling it. This adds an Always float rule for it.")
+                    .padding(.horizontal, -8)
+            }
             if let error = model.configError {
                 MenuRow(title: error, symbol: "exclamationmark.triangle.fill", tint: .orange) { run({ NSWorkspace.shared.open(ConfigStore.file) }, close) }
                     .help("Open config.json to fix it. Spacetile keeps using the last good settings.")
@@ -521,6 +536,10 @@ private struct MiniMapFooter: View {
                 .help("Save how every Desktop looks now as a profile, to apply again later")
             MenuRow(title: "Edit Profiles…", symbol: "square.and.pencil", shortcut: "⇧⌘P") { run(model.editProfiles, close) }
             Divider().padding(.vertical, 4)
+            MenuRow(title: "Something Looks Wrong", symbol: "exclamationmark.bubble") { run({ model.manager.perform(.markWrong) }, close) }
+                .help("Notes the moment in Spacetile's diagnostic journal and records where every window is")
+            MenuRow(title: "Save Diagnostic Report…", symbol: "doc.text.magnifyingglass") { run(Diagnostics.saveReport, close) }
+                .help("Saves the last 24 hours of the journal to attach to a support email. It has no window titles.")
             MenuRow(title: "Check for Updates…", symbol: "arrow.triangle.2.circlepath") { run(model.checkForUpdates, close) }
             MenuRow(title: "Settings…", symbol: "gearshape", shortcut: "⌘,") { run(model.openSettings, close) }
             MenuRow(title: "Quit Spacetile", symbol: "power", shortcut: "⌘Q") { NSApp.terminate(nil) }

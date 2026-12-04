@@ -6,8 +6,7 @@ import SpacetileCore
 /// launch to put back, so a development build and the release each keep their own. Not a profile:
 /// nothing lists or edits it.
 enum SessionStore {
-    static let file = URL.applicationSupportDirectory
-        .appending(path: "\(Bundle.main.bundleIdentifier ?? "com.kodehort.spacetile")/session.json")
+    static let file = Paths.support.appending(path: "session.json")
 
     /// When the Mac last started, in seconds since 1970.
     static let boot: Int = {

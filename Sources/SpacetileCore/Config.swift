@@ -66,6 +66,28 @@ public enum Command: Equatable, Sendable {
     case stepFullScreen(forward: Bool)
     /// Turns a display setting on or off and saves it to config.json.
     case toggle(SettingToggle)
+    /// Marks the diagnostic journal and records where every window is: something looks wrong.
+    case markWrong
+    /// Moves the focused window's selected native tab to a Space as a window of its own, through the
+    /// app's Move Tab to New Window. A window with one tab moves whole. Focus stays on the source
+    /// window unless `follow`.
+    case sendTab(Int, follow: Bool)
+}
+
+/// Finds an app's Move Tab to New Window menu item: by AppKit's action identifier, or by title in
+/// apps that don't use it, such as Chromium browsers.
+public enum MoveTabMenuItem {
+    public static let identifier = "moveTabToNewWindow:"
+    /// The item's title in the languages Spacetile knows, for apps without the identifier.
+    public static let titles: Set<String> = [
+        "Move Tab to New Window", "Tab in neues Fenster bewegen", "Déplacer l’onglet vers une nouvelle fenêtre",
+        "Mover pestaña a una ventana nueva", "Sposta pannello in una nuova finestra", "Tab naar nieuw venster verplaatsen",
+        "タブを新規ウインドウに移動", "将标签页移到新窗口",
+    ]
+
+    public static func matches(identifier: String?, title: String?) -> Bool {
+        identifier == Self.identifier || title.map(titles.contains) == true
+    }
 }
 
 /// The on-off settings a command can flip.
@@ -120,6 +142,11 @@ public struct FloatRules: Sendable {
     public var apps: Set<String>
     /// App name → title pattern; a window whose title contains a match floats (yabai regex semantics).
     public var titles: [(app: String, pattern: String)]
+    /// Apps, by name or bundle ID, whose resizable windows tile even when Spacetile would float them
+    /// (utilities, panels, browser popups). The float rules above still win.
+    public var tiled: Set<String> = []
+
+    public func tiles(app: String, bundleID: String) -> Bool { tiled.contains(app) || tiled.contains(bundleID) }
 
     public func floats(app: String, title: String) -> Bool {
         apps.contains(app) || titles.contains { $0.app == app && title.range(of: $0.pattern, options: .regularExpression) != nil }
@@ -177,6 +204,8 @@ extension Command {
         case .fullScreenPair: return "fullscreen pair"
         case .stepFullScreen(let forward): return "space fullscreen \(forward ? "next" : "prev")"
         case .toggle(let setting): return "toggle \(setting.rawValue)"
+        case .markWrong: return "wrong"
+        case let .sendTab(n, follow): return "send tab \(n)" + (follow ? " follow" : "")
         }
     }
 
@@ -220,6 +249,9 @@ extension Command {
         case ("send", "display"):
             guard words.count == 3, words[2] == "next" || words[2] == "prev" else { return nil }
             self = .sendToDisplay(forward: words[2] == "next")
+        case ("send", "tab"):
+            guard (3...4).contains(words.count), let n = Int(words[2]), words.count == 3 || words[3] == "follow" else { return nil }
+            self = .sendTab(n, follow: words.count == 4)
         case ("send", "next"): self = .sendStep(forward: true)
         case ("send", "prev"): self = .sendStep(forward: false)
         case let ("send", n?): guard let n = Int(n) else { return nil }; self = .sendToSpace(n)
@@ -231,6 +263,7 @@ extension Command {
         case ("restore", nil): self = .restore
         case ("pause", nil): self = .togglePause
         case ("settings", nil): self = .openSettings
+        case ("wrong", nil): self = .markWrong
         case ("fullscreen", nil): self = .toggleFullScreen
         case ("fullscreen", "pair") where words.count == 2: self = .fullScreenPair
         case let ("toggle", name?):

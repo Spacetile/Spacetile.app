@@ -42,12 +42,24 @@ public struct WindowRef: Codable, Hashable, Sendable {
     /// of its app goes to takes that ref, so applying a profile again doesn't trade an app's windows
     /// between Desktops when it has reopened them in another order; the rest pair up in opening
     /// order. `space` is nil for a ref with no Desktop to go to.
+    ///
+    /// Before any of that, a ref with a `hint` takes the live window showing the same document or
+    /// title (`live`), so an app's windows go back to their own places whatever order it reopens them.
     public static func match(_ refs: [(ref: WindowRef, space: Int?)],
-                             to windows: [(id: WindowID, app: String, space: Int)]) -> [WindowRef: WindowID] {
+                             to windows: [(id: WindowID, app: String, space: Int)],
+                             hints: [String: WindowHint] = [:], live: [WindowID: WindowHint] = [:]) -> [WindowRef: WindowID] {
         var matched: [WindowRef: WindowID] = [:]
         var left = windows.sorted { $0.id < $1.id }
         let ordered = refs.sorted { ($0.ref.app, $0.ref.index) < ($1.ref.app, $1.ref.index) }
-        for (ref, space) in ordered {
+        // Documents first, so a title shared by two windows can't take one a document names
+        for same in [WindowHint.sameDocument, WindowHint.sameTitle] {
+            for (ref, _) in ordered where matched[ref] == nil {
+                guard let hint = hints[ref.key],
+                      let at = left.firstIndex(where: { $0.app == ref.app && live[$0.id].map { same(hint)($0) } == true }) else { continue }
+                matched[ref] = left.remove(at: at).id
+            }
+        }
+        for (ref, space) in ordered where matched[ref] == nil {
             guard let space, let at = left.firstIndex(where: { $0.app == ref.app && $0.space == space }) else { continue }
             matched[ref] = left.remove(at: at).id
         }

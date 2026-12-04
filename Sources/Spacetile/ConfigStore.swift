@@ -5,7 +5,7 @@ import SpacetileCore
 /// changes (from an editor or the settings window). A file that doesn't parse leaves the last good
 /// settings running and is never overwritten; the error is reported instead.
 final class ConfigStore {
-    static let directory = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".config/spacetile", directoryHint: .isDirectory)
+    static let directory = Paths.config
     static let file = directory.appending(path: "config.json")
 
     private(set) var settings = Settings.default

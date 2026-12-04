@@ -83,6 +83,7 @@ func entry(_ action: KeyAction) throws -> Entry {
 }
 
 // Settings → Keys lists the numbered Spaces first, then the families.
+// `send tab N` stays out: Raycast allows 100 commands, and Run Command sends it
 let numbered = (1...10).flatMap { ["space \($0)", "send \($0)"] }
     .map { Entry(name: commandName($0), command: $0, title: KeyAction.title(for: $0), icon: nil) }
 let sections = [Section(title: "Spaces", actions: numbered)]

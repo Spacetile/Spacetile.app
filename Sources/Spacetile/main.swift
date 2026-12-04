@@ -142,6 +142,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         welcome.target = self
         let checkForUpdates = item("Check for Updates…", #selector(checkForUpdates), "")
         checkForUpdates.target = self
+        let wrong = item("Something Looks Wrong", #selector(markWrong), "")
+        wrong.target = self
+        let report = item("Save Diagnostic Report…", #selector(saveReport), "")
+        report.target = self
         let menu = NSMenu()
         menu.addItem(submenu("Spacetile", [
             item("About Spacetile", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""),
@@ -167,7 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             spaces,
             profiles,
         ]))
-        menu.addItem(submenu("Help", [welcome]))
+        menu.addItem(submenu("Help", [welcome, .separator(), wrong, report]))
         return menu
     }
 
@@ -187,6 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         manager.licenceNeeded = licence.licenceNeeded
         #endif
         manager.start()
+        welcome.manager = manager
         mouse = Mouse(manager: manager)
         mouse?.onDisabled = { [weak self] in self?.checkAccessibility() }
         watchAccessibility()
@@ -211,9 +216,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                           openLicence: { [weak self] in self?.settingsWindow?.show(pane: "Licence") },
                           showWelcome: { [weak self] in self?.welcome.show() },
                           openSpaces: { [weak self] in self?.openSpaces() },
-                          checkForUpdates: { [weak self] in self?.checkForUpdates() })
+                          checkForUpdates: { [weak self] in self?.checkForUpdates() },
+                          floatApp: { [weak self] app in self?.alwaysFloat(app) })
         config.start()
         WindowPreviews.shared.enabled = config.settings.showsWindowPreviews
+        SecureInputWatch.shared.bound = { [config] in
+            config.settings.usesShortcuts ? config.settings.bindings.compactMap { try? $0.binding.get().0 } : []
+        }
+        SecureInputWatch.shared.onChange = { [weak self] in self?.miniMap?.model.secureInput = SecureInputWatch.shared.hold }
+        SecureInputWatch.shared.start()
         FocusFilterRouter.handler = { [manager] in manager.perform(.load($0)) }
         settingsWindow = hotkeys.map {
             SettingsWindow(config: config, hotkeys: $0, manager: manager, licence: licence,
@@ -401,6 +412,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func checkForUpdates() { updates.check() }
 
+    @objc private func markWrong() { manager.perform(.markWrong) }
+
+    /// Adds an Always float rule for `app` and floats the windows it kept moving back.
+    private func alwaysFloat(_ app: String) {
+        guard config.error == nil else { return log.error("always float \(app, privacy: .public): config.json has an error, not saving") }
+        var settings = config.settings
+        if !settings.floatApps.contains(app) { settings.floatApps.append(app) }
+        config.save(settings)
+        manager.floatNotRetiled(app: app)
+    }
+
+    @objc private func saveReport() { Diagnostics.saveReport() }
+
     @objc private func openProfiles() { settingsWindow?.showProfiles() }
 
     @objc private func openSpaces() {
@@ -484,6 +508,8 @@ func postCommand(_ text: String) {
 // Launch Services and Xcode add `-…` flags, which aren't commands.
 let arguments = CommandLine.arguments.dropFirst()
 if let first = arguments.first, !first.hasPrefix("-") {
+    // `doctor` and `debug` print what the running copy wrote down, rather than sending a command
+    if Diagnostics.runFromCommandLine(Array(arguments)) { exit(0) }
     postCommand(arguments.joined(separator: " "))
     exit(0)
 }

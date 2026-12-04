@@ -34,6 +34,11 @@ import Testing
         ("display prev", .focusDisplay(forward: false)),
         ("send display next", .sendToDisplay(forward: true)),
         ("send display left", nil),
+        ("send tab 2", .sendTab(2, follow: false)),
+        ("send tab 2 follow", .sendTab(2, follow: true)),
+        ("send tab two", nil),
+        ("send tab 2 stay", nil),
+        ("wrong", .markWrong),
         ("grow", .resize(grow: true)),
         ("pop out", .popOut),
         ("pop in", .popIn),
@@ -45,5 +50,22 @@ import Testing
     ])
     func parses(text: String, expected: Command?) {
         #expect(Command(text) == expected)
+    }
+}
+
+@Suite struct MoveTabMenuItems {
+    @Test func matchesTheActionOrAKnownTitle() {
+        #expect(MoveTabMenuItem.matches(identifier: "moveTabToNewWindow:", title: "Anything"))
+        #expect(MoveTabMenuItem.matches(identifier: nil, title: "Move Tab to New Window"))
+        #expect(!MoveTabMenuItem.matches(identifier: "mergeAllWindows:", title: "Merge All Windows"))
+        #expect(!MoveTabMenuItem.matches(identifier: nil, title: nil))
+    }
+
+    @Test func sendTabRoundTripsAndHasATitle() {
+        for command in [Command.sendTab(4, follow: false), .sendTab(4, follow: true)] {
+            #expect(Command(command.text) == command)
+        }
+        #expect(KeyAction.title(for: "send tab 4") == "Send tab to Space 4")
+        #expect(KeyAction.title(for: "send tab 4 follow") == "Send tab to Space 4 and follow")
     }
 }

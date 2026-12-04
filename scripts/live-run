@@ -1,0 +1,233 @@
+#!/usr/bin/env swift
+// Drives a real Spacetile against throwaway TextEdit and Finder windows and checks each step against
+// the window server and Spacetile's own state. Moves real windows: run it on a VM or a spare Mac,
+// never on a desktop you're working on.
+//
+//   app/scripts/live-run --test-mac [--app /Applications/Spacetile.app] [--out DIR]
+//   app/scripts/live-run --host user@test-mac [--app …]    copies itself there, runs, fetches the report
+//
+// Spacetile runs with SPACETILE_HOME in the output directory, so the run never reads or writes your
+// own settings, profiles, session or journal. A Spacetile already running is quit first and opened
+// again at the end. Needs Accessibility for Spacetile and Automation for this terminal (TextEdit,
+// Finder, System Events), and at least two Desktops on the main display.
+import AppKit
+import Foundation
+
+// MARK: - Arguments
+
+var arguments = Array(CommandLine.arguments.dropFirst())
+func option(_ name: String) -> String? {
+    guard let index = arguments.firstIndex(of: name), index + 1 < arguments.count else { return nil }
+    return arguments[index + 1]
+}
+let usage = "usage: live-run --test-mac [--app PATH] [--out DIR] | --host user@mac [--app PATH]"
+if arguments.contains("--help") || arguments.contains("-h") {
+    print(usage)
+    exit(0)
+}
+let appPath = option("--app") ?? "/Applications/Spacetile.app"
+let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+let out = URL(filePath: option("--out") ?? "/tmp/spacetile-live-\(stamp)", directoryHint: .isDirectory)
+
+@discardableResult
+func run(_ path: String, _ args: [String], environment: [String: String] = [:]) -> (status: Int32, output: String) {
+    let process = Process()
+    process.executableURL = URL(filePath: path)
+    process.arguments = args
+    process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = pipe
+    do { try process.run() } catch { return (-1, "\(error)") }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+}
+
+if let host = option("--host") {
+    // Runs this script on the test Mac and copies the report back
+    let remote = "/tmp/spacetile-live-run.swift"
+    let remoteOut = "/tmp/spacetile-live-\(stamp)"
+    let ssh = ProcessInfo.processInfo.environment["LIVE_RUN_SSH"] ?? "/usr/bin/ssh"
+    guard run("/usr/bin/scp", [CommandLine.arguments[0], "\(host):\(remote)"]).status == 0 else { fatalError("couldn't copy the script to \(host)") }
+    let result = run(ssh, [host, "swift \(remote) --test-mac --app '\(appPath)' --out \(remoteOut)"])
+    print(result.output)
+    try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+    run("/usr/bin/scp", ["-r", "\(host):\(remoteOut)/.", out.path])
+    print("report: \(out.path)")
+    exit(result.status)
+}
+
+guard arguments.contains("--test-mac") else {
+    print("""
+    live-run moves real windows and quits any running Spacetile. Run it on a VM or a spare Mac only.
+    Pass --test-mac to confirm this is one, or --host user@mac to run it on another Mac.
+    \(usage)
+    """)
+    exit(2)
+}
+
+// MARK: - Helpers
+
+let executable = "\(appPath)/Contents/MacOS/Spacetile"
+let home = out.appending(path: "home", directoryHint: .isDirectory)
+try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+let environment = ["SPACETILE_HOME": home.path]
+
+func spacetile(_ command: String) {
+    run(executable, command.split(separator: " ").map(String.init), environment: environment)
+}
+
+func osascript(_ script: String) -> String {
+    run("/usr/bin/osascript", ["-e", script]).output.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func wait(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
+
+/// On-screen normal windows of an app, by window number.
+func windows(of owner: String) -> [UInt32: CGRect] {
+    let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    var result: [UInt32: CGRect] = [:]
+    for entry in info where entry[kCGWindowOwnerName as String] as? String == owner && entry[kCGWindowLayer as String] as? Int == 0 {
+        guard let id = entry[kCGWindowNumber as String] as? UInt32,
+              let bounds = (entry[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }) else { continue }
+        result[id] = bounds
+    }
+    return result
+}
+
+struct State: Decodable {
+    struct Window: Decodable {
+        let id: UInt32
+        let floating: Bool?
+    }
+    struct Desktop: Decodable {
+        let desktop: Int
+        let windows: [Window]
+    }
+    let paused: Bool
+    let desktops: [Desktop]
+}
+
+/// Spacetile's state after it has had time to write it (it saves a second after changes).
+func state() -> State? {
+    wait(1.5)
+    return (try? Data(contentsOf: home.appending(path: "support/state.json"))).flatMap { try? JSONDecoder().decode(State.self, from: $0) }
+}
+
+func desktop(of id: UInt32, in state: State?) -> Int? {
+    state?.desktops.first { $0.windows.contains { $0.id == id } }?.desktop
+}
+
+/// Whether the frames sit side by side without overlapping, within the main display.
+func tiled(_ frames: [CGRect]) -> Bool {
+    let display = CGDisplayBounds(CGMainDisplayID())
+    for (i, a) in frames.enumerated() {
+        guard display.insetBy(dx: -1, dy: -1).contains(a) else { return false }
+        for b in frames.dropFirst(i + 1) where a.insetBy(dx: 1, dy: 1).intersects(b.insetBy(dx: 1, dy: 1)) { return false }
+    }
+    return true
+}
+
+var results: [(step: String, passed: Bool, detail: String)] = []
+func check(_ step: String, _ passed: Bool, _ detail: String) {
+    results.append((step, passed, detail))
+    print("\(passed ? "PASS" : "FAIL")  \(step): \(detail)")
+}
+
+// MARK: - Setup
+
+let wasRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.kodehort.spacetile").isEmpty
+for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.kodehort.spacetile") { app.terminate() }
+wait(2)
+let before = Set(windows(of: "TextEdit").keys)
+let launched = Process()
+launched.executableURL = URL(filePath: executable)
+launched.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+try launched.run()
+wait(4)
+
+// MARK: - Steps
+
+// 1. Three new windows tile side by side
+for _ in 0..<3 {
+    _ = osascript("tell application \"TextEdit\" to make new document")
+    wait(0.8)
+}
+_ = osascript("tell application \"TextEdit\" to activate")
+wait(1.5)
+let created = windows(of: "TextEdit").filter { !before.contains($0.key) }
+let ids = created.keys.sorted()
+var current = state()
+check("boot", ids.count == 3 && tiled(Array(created.values)) && ids.allSatisfy { desktop(of: $0, in: current) != nil },
+      "\(ids.count) windows, tiled: \(tiled(Array(created.values)))")
+let tiles = created
+
+// 2. Minimising one reflows the others; restoring puts it back in its tile
+_ = osascript("tell application \"TextEdit\" to set miniaturized of window 2 to true")
+wait(1.5)
+let reflowed = windows(of: "TextEdit").filter { ids.contains($0.key) }
+check("minimise", reflowed.count == 2 && tiled(Array(reflowed.values)), "\(reflowed.count) windows left on screen")
+_ = osascript("tell application \"TextEdit\" to set miniaturized of every window to false")
+wait(2)
+let restored = windows(of: "TextEdit").filter { ids.contains($0.key) }
+let sameTiles = restored.count == 3 && restored.allSatisfy { id, frame in tiles[id].map { abs($0.minX - frame.minX) < 4 && abs($0.minY - frame.minY) < 4 } ?? false }
+check("restore", sameTiles, "back in the same tiles: \(sameTiles)")
+
+// 3. Send the focused window to Desktop 2 and back
+let focused = ids.last!
+spacetile("send 2")
+current = state()
+check("send", desktop(of: focused, in: current) == 2, "on desktop \(desktop(of: focused, in: current).map(String.init) ?? "none")")
+spacetile("send 1")
+current = state()
+check("send back", desktop(of: focused, in: current) == 1, "on desktop \(desktop(of: focused, in: current).map(String.init) ?? "none")")
+
+// 4. A new native tab keeps its group's tile instead of splitting it
+let finderBefore = Set(windows(of: "Finder").keys)
+_ = osascript("tell application \"Finder\" to make new Finder window")
+wait(1.5)
+let finderWindow = windows(of: "Finder").keys.first { !finderBefore.contains($0) }
+let tileCount = { (state()?.desktops.flatMap(\.windows).count) ?? 0 }
+let countBefore = tileCount()
+_ = osascript("tell application \"Finder\" to activate")
+_ = osascript("tell application \"System Events\" to keystroke \"t\" using command down")
+wait(1.5)
+let countAfter = tileCount()
+check("new tab", finderWindow != nil && countAfter == countBefore, "tiles before \(countBefore), after \(countAfter)")
+_ = osascript("tell application \"System Events\" to keystroke \"w\" using command down")
+wait(1.5)
+check("close tab", tileCount() == countBefore, "tiles \(tileCount())")
+
+// 5. Float and tile again
+_ = osascript("tell application \"TextEdit\" to activate")
+wait(0.5)
+spacetile("float")
+current = state()
+let floated = current?.desktops.flatMap(\.windows).contains { ids.contains($0.id) && $0.floating == true } ?? false
+check("float", floated, "a TextEdit window floats: \(floated)")
+spacetile("float")
+
+// 6. The journal records a mark, and doctor reports it
+spacetile("wrong")
+wait(1)
+let doctor = run(executable, ["doctor", "1"], environment: environment).output
+check("doctor", doctor.contains("Marked as wrong: 1"), doctor.contains("Marked as wrong: 1") ? "mark reported" : "no mark in the report")
+try doctor.write(to: out.appending(path: "doctor.txt"), atomically: true, encoding: .utf8)
+
+// MARK: - Clean up
+
+_ = osascript("tell application \"TextEdit\" to close (every document whose path is missing value) saving no")
+if let finderWindow {
+    _ = osascript("tell application \"Finder\" to close (every Finder window whose id is \(finderWindow))")
+}
+launched.terminate()
+launched.waitUntilExit()
+if wasRunning { NSWorkspace.shared.open(URL(filePath: appPath)) }
+
+let passed = results.allSatisfy(\.passed)
+let report = results.map { "\($0.passed ? "PASS" : "FAIL")  \($0.step): \($0.detail)" }.joined(separator: "\n")
+    + "\n\n\(results.filter(\.passed).count) of \(results.count) steps passed\n"
+try report.write(to: out.appending(path: "report.txt"), atomically: true, encoding: .utf8)
+print("\n\(passed ? "PASSED" : "FAILED"): report in \(out.path)")
+exit(passed ? 0 : 1)

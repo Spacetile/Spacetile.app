@@ -499,6 +499,11 @@
         "title" : "Open Settings"
       },
       {
+        "command" : "wrong",
+        "name" : "wrong",
+        "title" : "Something looks wrong"
+      },
+      {
         "command" : "toggle spacing",
         "name" : "toggle-spacing",
         "title" : "Toggle spacing"

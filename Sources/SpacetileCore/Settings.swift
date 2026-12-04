@@ -24,6 +24,9 @@ public struct Settings: Codable, Equatable, Sendable {
     /// Apps whose windows always float.
     public var floatApps: [String]
     public var floatTitles: [TitleRule]
+    /// Apps, by name or bundle ID, whose windows tile even when Spacetile would float them by default:
+    /// utilities, settings panes, browser popups.
+    public var tileApps: [String]?
     public var spaces: [SpaceSettings]
     /// Fixed spacing in points, or nil for the automatic display-width rule.
     public var padding: Double?
@@ -139,7 +142,7 @@ public struct Settings: Codable, Equatable, Sendable {
     }
 
     public var floatRules: FloatRules {
-        FloatRules(apps: Set(floatApps), titles: floatTitles.map { ($0.app, $0.title) })
+        FloatRules(apps: Set(floatApps), titles: floatTitles.map { ($0.app, $0.title) }, tiled: Set(tileApps ?? []))
     }
 
     public var spaceRules: SpaceRules {

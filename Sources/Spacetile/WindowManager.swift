@@ -44,7 +44,13 @@ final class WindowManager {
     private var occupancy: (spaces: [Bool], at: Date) = ([], .distantPast)
 
     private var windows: [WindowID: AXWindow] = [:]
-    private var layouts: [Spaces.ID: SpaceLayout] = [:]
+    /// Every Space's layout and the decisions that change them; `system` answers its questions.
+    private var desk = Desk()
+    private lazy var system = LiveWindowSystem(manager: self)
+    private var layouts: [Spaces.ID: SpaceLayout] {
+        get { desk.layouts }
+        set { desk.layouts = newValue }
+    }
     /// Set while tracking the windows already open on a Space shown for the first time since
     /// launch, so nothing moves before the last session's layout is back.
     private var launching = false
@@ -57,7 +63,10 @@ final class WindowManager {
     private var sessionSave: DispatchWorkItem?
     /// The tiled window new windows split beside. Only windows already in a tree are recorded, so a
     /// new window that grabs focus before its creation event arrives can't become its own anchor.
-    private var lastFocusedTiled: [Spaces.ID: WindowID] = [:]
+    private var lastFocusedTiled: [Spaces.ID: WindowID] {
+        get { desk.lastFocusedTiled }
+        set { desk.lastFocusedTiled = newValue }
+    }
     /// The empty display `display next|prev` last moved to. Focus stays on the window it left, so
     /// without this the next step would start from that window's display again.
     private var emptyDisplay: String?
@@ -78,10 +87,11 @@ final class WindowManager {
     private var displaysUnsettled = false
     private var displayChangeMoves = DisplayChangeMoves()
     /// Smallest sizes windows accepted, learned by reading frames back after each write.
-    private var minimumSizes: MinimumSizes = [:]
+    private var minimumSizes: MinimumSizes {
+        get { desk.minimumSizes }
+        set { desk.minimumSizes = newValue }
+    }
     private var observers: [pid_t: AXObserver] = [:]
-    /// Where windows now in native full screen or minimised sat, so coming back puts them there.
-    private var savedSlots: [WindowID: (pid: pid_t, space: Spaces.ID, slot: SpaceLayout.Slot)] = [:]
     private var previewCapture: DispatchWorkItem?
     /// Apps with a window `track` passed over for being full screen, to look at again after Space changes.
     private var fullScreenPIDs: Set<pid_t> = []
@@ -91,6 +101,36 @@ final class WindowManager {
     /// Windows something other than Spacetile moved or resized, waiting to be read as macOS tiling
     /// once the moves stop (Fill & Arrange moves several windows one after another).
     private var movedByOthers: Set<WindowID> = []
+    /// Decides when a window arriving or leaving is a native tab taking over a tile.
+    private var tabs: TabHandover {
+        get { desk.tabs }
+        set { desk.tabs = newValue }
+    }
+    /// Windows that had more than one native tab when last looked at, so closing one holds its tile.
+    private var tabbed: Set<WindowID> = []
+    private var tabSettle: DispatchWorkItem?
+    /// Laid-out windows sitting away from where Spacetile put them, for the journal.
+    private var disagreements = DisagreementWatch()
+    private var diagnosticsTimer: Timer?
+    private var lastSnapshot = Date.distantPast
+    /// Windows whose app keeps moving them back: past a few reverts Spacetile stops retiling them.
+    private var fights = FrameFights()
+    /// `send tab` requests, run one at a time: each waits for its tab's window before the next.
+    private var tabSends: [(target: Spaces.ID, follow: Bool)] = []
+    /// The send waiting for its tab's window.
+    private var activeTabSend: ActiveTabSend?
+
+    private struct ActiveTabSend {
+        let source: AXWindow
+        /// The source window's frame and tile when the menu item was pressed.
+        let frame: CGRect?
+        let space: Spaces.ID
+        let target: Spaces.ID
+        let follow: Bool
+        let started: Date
+        /// How long the app has to produce the tab's window.
+        static let timeout: TimeInterval = 0.8
+    }
     private var nativeSettle: DispatchWorkItem?
     /// A window's tile before macOS tiled it, for its Return to Previous Size.
     private var beforeNativeTile: [WindowID: CGRect] = [:]
@@ -154,6 +194,10 @@ final class WindowManager {
 
     func start() {
         started = true
+        // A Space's first layout takes its Desktop's mode and the algorithms in Settings
+        desk.newLayout = { [unowned self] space in
+            SpaceLayout(mode: spaceRules.layout(forSpace: Spaces.number(of: space)), tiling: tiling, stacking: stacking)
+        }
         highlight.isSuspended = isPaused
         // A hung app must not freeze tiling for everyone else
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
@@ -206,6 +250,11 @@ final class WindowManager {
         launching = false
         for space in layouts.keys { apply(space) }
         spaceChanged()
+        Diagnostics.record(JournalEntry(at: Date(), kind: .start,
+                                        detail: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String))
+        diagnosticsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            MainActor.assumeIsolated { self.checkArrangement() }
+        }
     }
 
     /// Before a Space shown for the first time since launch is laid out: it goes back to the layout
@@ -217,7 +266,7 @@ final class WindowManager {
             if let saved = pendingSession.removeValue(forKey: space),
                let (layout, live) = saved.restorable(mode: spaceRules.layout(forSpace: Spaces.number(of: space)), isHere: { id, app in
                    windows[id]?.bundleID == app && layouts[space]?.contains(id) == true
-               }, floats: { id in windows[id].map { floatRules.floats(app: $0.appName, title: $0.title) } == true }) {
+               }, floats: { id in windows[id].map(floatsByDefault) == true }) {
                 restore(layout, on: space, live: live)
             } else if adoptArrangement(on: space) {
                 log.notice("first shown: keeping the arrangement on desktop \(Spaces.number(of: space) ?? 0)")
@@ -236,6 +285,7 @@ final class WindowManager {
     private func saveSession() {
         sessionSave?.cancel()
         sessionSave = nil
+        writeDebugState()
         let spaces = layouts.compactMap { space, layout -> Session.Space? in
             let tracked = (layout.tree.windows + layout.floating).compactMap { id in windows[id].map { (id: id, app: $0.bundleID) } }
             guard !tracked.isEmpty else { return nil }
@@ -322,9 +372,13 @@ final class WindowManager {
             pausedByHand.toggle()
             return pauseChanged()
         }
+        if command == .markWrong { return markWrong() }
         guard !isPaused else { return log.notice("\(command.text, privacy: .public): paused") }
         switch command {
-        case .retile: return spaceChanged()
+        case .retile:
+            // Windows whose app fought their tile get another chance
+            fights.forgetAll()
+            return spaceChanged()
         case .focusSpace(let position): return Spaces.switchTo(position: position)
         case .stepSpace(let forward):
             // From a full-screen Space too: the Desktop beside it
@@ -387,6 +441,12 @@ final class WindowManager {
             return send(focused, to: target, from: space)
         case .sendStep(let forward):
             return sendToAdjacentSpace(focused.id, forward: forward)
+        case let .sendTab(position, follow):
+            let desktops = Spaces.desktops
+            guard let display = desktops.display(of: space), let target = desktops.space(position: position, on: display) else { return }
+            guard !display.isFullScreen(target) else { return log.notice("send tab \(position): a full-screen app's Space, can't take windows") }
+            tabSends.append((target, follow))
+            return startTabSend()
         case .sendToDisplay(let forward):
             let desktops = Spaces.desktops
             guard let from = desktops.display(of: space), let to = desktops.neighbor(of: from, forward: forward) else { return }
@@ -416,7 +476,7 @@ final class WindowManager {
         case .popIn: layout.popIn()
         case .toggleSplit: layout.toggleSplit(of: focused.id)
         case .retile, .focusSpace, .capture, .load, .stepSpace, .lastSpace, .togglePause, .openSettings, .focusDisplay,
-             .toggleFullScreen, .fullScreenPair, .stepFullScreen, .toggle: break
+             .toggleFullScreen, .fullScreenPair, .stepFullScreen, .toggle, .markWrong: break
         }
         switch command {
         case .place, .resize, .restore: break
@@ -529,16 +589,105 @@ final class WindowManager {
         if followsSends { Spaces.switchTo(target) { self.focus(window.id) } }
     }
 
+    // MARK: - Sending tabs
+
+    /// Starts the next queued `send tab`: presses the focused app's Move Tab to New Window and waits
+    /// for the tab's window. AppKit apps detach the selected tab as the same window, at a new frame;
+    /// Chromium browsers open a new window. A window with one tab, or an app without the item, is
+    /// sent whole.
+    private func startTabSend() {
+        guard activeTabSend == nil, !tabSends.isEmpty else { return }
+        let (target, follow) = tabSends.removeFirst()
+        guard let focused = focusedWindow(), windows[focused.id] != nil, let space = layoutSpace(of: focused.id) ?? Spaces.space(of: focused.id) else {
+            log.notice("send tab: no tracked window has focus")
+            return startTabSend()
+        }
+        let item = AXUIElement.menuItem(of: focused.pid, matching: MoveTabMenuItem.matches)
+        guard let item, item.value(of: kAXEnabledAttribute) as Bool? != false, focused.hasTabs else {
+            log.notice("send tab: \(focused.appName, privacy: .public) has one tab here, sending the window")
+            sendWhole(focused, to: target, from: space, follow: follow)
+            return startTabSend()
+        }
+        activeTabSend = ActiveTabSend(source: focused, frame: written[focused.id]?.frame ?? focused.frame, space: space,
+                                      target: target, follow: follow, started: Date())
+        log.notice("send tab: pressing Move Tab to New Window in \(focused.appName, privacy: .public)")
+        AXUIElementPerformAction(item, kAXPressAction as CFString)
+        watchTabSend()
+    }
+
+    /// Looks every 0.1 s for an AppKit tab that left its group; Chromium's new window arrives
+    /// through `track`. Gives up after `ActiveTabSend.timeout`, leaving the tab where the app put it.
+    private func watchTabSend() {
+        guard let send = activeTabSend else { return }
+        if let frame = send.source.frame, !TabHandover.sameFrame(frame, send.frame) {
+            return finishTabSend(detached: send.source)
+        }
+        guard Date().timeIntervalSince(send.started) < ActiveTabSend.timeout else {
+            log.notice("send tab: no window for the tab, leaving it where \(send.source.appName, privacy: .public) put it")
+            refuse("\(send.source.appName) didn't open a window for the tab")
+            activeTabSend = nil
+            return startTabSend()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.watchTabSend() }
+    }
+
+    /// A new window of the app sending a tab is that tab. True if it was taken.
+    private func takeSentTab(_ window: AXWindow) -> Bool {
+        guard let send = activeTabSend, send.source.pid == window.pid, window.id != send.source.id else { return false }
+        guard register(window) else { return false }
+        finishTabSend(detached: window)
+        return true
+    }
+
+    /// Sends the tab's window to the target Desktop. When it's the source window itself (AppKit),
+    /// the tab its group selected next takes over its tile.
+    private func finishTabSend(detached tab: AXWindow) {
+        guard let send = activeTabSend else { return }
+        activeTabSend = nil
+        movedByOthers.remove(tab.id)
+        var stayed = send.source
+        if tab.id == send.source.id {
+            let successor = AXUIElement.windows(of: tab.pid).first { $0.id != tab.id && TabHandover.sameFrame($0.frame, send.frame) }
+            if let successor, windows[successor.id] != nil || register(successor) {
+                // The successor takes the tile, so the tab has none and joins the target as new
+                layouts[send.space]?.replace(tab.id, with: successor.id)
+                stayed = successor
+            }
+        }
+        log.notice("send tab: window \(tab.id) to desktop \(Spaces.number(of: send.target) ?? 0)")
+        journal("tab sent to another Desktop", tab.id)
+        Spaces.move(tab.id, to: send.target)
+        if layoutSpace(of: tab.id) != nil {
+            relocate(tab.id, from: layoutSpace(of: tab.id)!, to: send.target)
+        } else {
+            var layout = layout(for: send.target)
+            let (bounds, spacing) = tileArea(for: send.target)
+            layout.add(tab.id, app: tab.bundleID, beside: lastFocusedTiled[send.target], in: bounds, gap: spacing.gap,
+                       ratio: spacing.ratio, minimumSizes: minimumSizes)
+            layouts[send.target] = layout
+            apply(send.target)
+        }
+        apply(send.space)
+        if send.follow {
+            Spaces.switchTo(send.target) { self.focus(tab.id) }
+        } else {
+            Focus.focus(stayed)
+        }
+        startTabSend()
+    }
+
+    /// `send tab` for a window with one tab: the window goes, following only if asked.
+    private func sendWhole(_ window: AXWindow, to target: Spaces.ID, from source: Spaces.ID, follow: Bool) {
+        guard target != source else { return }
+        Spaces.move(window.id, to: target)
+        relocate(window.id, from: source, to: target)
+        if follow { Spaces.switchTo(target) { self.focus(window.id) } }
+    }
+
     /// Moves a window's layout membership between Spaces, keeping float state.
     private func relocate(_ id: WindowID, from source: Spaces.ID, to target: Spaces.ID) {
-        let wasFloating = layouts[source]?.floating.contains(id) ?? false
-        layouts[source]?.remove(id)
-        if lastFocusedTiled[source] == id { lastFocusedTiled[source] = nil }
-        let (bounds, spacing) = tileArea(for: target)
-        var layout = layout(for: target)
-        layout.add(id, app: windows[id]?.bundleID, beside: lastFocusedTiled[target], in: bounds, gap: spacing.gap,
-                   floating: wasFloating, ratio: spacing.ratio, minimumSizes: minimumSizes)
-        layouts[target] = layout
+        desk.relocate(id, app: windows[id]?.bundleID, from: source, to: target, system: system)
+        journal("moved to another Desktop", id)
         apply(source)
         apply(target)
     }
@@ -752,7 +901,7 @@ final class WindowManager {
 
     private func terminated(_ pid: pid_t) {
         observers[pid] = nil
-        savedSlots = savedSlots.filter { $0.value.pid != pid }
+        desk.saved = desk.saved.filter { $0.value.app != pid }
         for window in windows.values where window.pid == pid { untrack(window.id) }
     }
 
@@ -774,14 +923,21 @@ final class WindowManager {
         for window in AXUIElement.windows(of: pid) { track(window, applyingRules: applyingRules) }
     }
 
-    private func track(_ window: AXWindow, applyingRules: Bool) {
+    /// `created` is for a window's creation event: a window opening at the frame of one of its app's
+    /// tiles may be a new tab about to be selected over it, so it waits to see.
+    private func track(_ window: AXWindow, applyingRules: Bool, created: Bool = false) {
         // Full screen, or still on its full-screen Space while leaving: tracked now it would never be
         // laid out, so wait; the Space change on leaving looks again
         if window.element.value(of: "AXFullScreen") == true || Spaces.space(of: window.id).map(Spaces.desktops.isFullScreen) == true {
             fullScreenPIDs.insert(window.pid)
             return
         }
+        if created, takeSentTab(window) { return }
         guard register(window) else { return }
+        if created, window.isLaidOut {
+            let tiles = laidOutWindows(of: window.pid)
+            return perform(tabs.opened(tabWindow(window, frame: window.frame), tiles: tiles, now: Date()))
+        }
         layoutIfTileable(window, applyingRules: applyingRules)
     }
 
@@ -791,6 +947,7 @@ final class WindowManager {
         guard windows[window.id] == nil, window.element.value(of: kAXSubroleAttribute) == kAXStandardWindowSubrole as String,
               let observer = observers[window.pid] else { return false }
         windows[window.id] = window
+        if window.hasTabs { tabbed.insert(window.id) }
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         // Moves and resizes are for reading macOS's own tiling
         for name in [kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification,
@@ -803,7 +960,9 @@ final class WindowManager {
     /// Adds a tracked window to its Space's layout, floating it when a rule says so. New windows of
     /// apps with a Space rule are moved there first; Spacetile stays on the current Space.
     private func layoutIfTileable(_ window: AXWindow, applyingRules: Bool = false) {
-        guard window.isTileable else { return }
+        guard window.isLaidOut else { return }
+        let kind = WindowKind.classify(window.traits, tiles: floatRules.tiles(app: window.appName, bundleID: window.bundleID))
+        if kind == .ignore { return }
         var space = Spaces.space(of: window.id) ?? Spaces.active
         var routedByRule = false
         // Only full-screen windows belong on a full-screen app's Space; anything else there floats
@@ -813,17 +972,16 @@ final class WindowManager {
             routedByRule = byRule
             Spaces.move(window.id, to: space)
         }
-        let floats = floatRules.floats(app: window.appName, title: window.title)
-        let (bounds, spacing) = tileArea(for: space)
-        var layout = layout(for: space)
-        if let saved = savedSlots.removeValue(forKey: window.id), saved.space == space, layout.reinsert(window.id, at: saved.slot) {
-            log.notice("window \(window.id) back in its old place")
-        } else {
-            layout.add(window.id, app: window.bundleID, beside: lastFocusedTiled[space], in: bounds, gap: spacing.gap,
-                       floating: floats, ratio: spacing.ratio, minimumSizes: minimumSizes)
+        var floats = floatRules.floats(app: window.appName, title: window.title)
+        if case .float(let reason) = kind, !floats {
+            floats = true
+            log.notice("window \(window.id) \(window.appName, privacy: .public) floats: \(reason, privacy: .public)")
         }
-        layouts[space] = layout
+        if desk.place(window.id, app: window.bundleID, on: space, floating: floats, system: system) {
+            log.notice("window \(window.id) back in its old place")
+        }
         log.notice("tracked \(window.id) \(window.appName, privacy: .public) on space \(Spaces.number(of: space) ?? 0) floating=\(floats)")
+        journal(floats ? "floating" : "tiled", window.id)
         apply(space)
         if routedByRule, followsRouting {
             Spaces.switchTo(space) { self.focus(window.id) }
@@ -883,6 +1041,64 @@ final class WindowManager {
                   current.tiles(of: space)?.windows.contains(id) ?? true else { return nil }
             return (id, bundleID, space, bounds, pid)
         }
+    }
+
+    // MARK: - Suggested profile
+
+    /// What applying the suggested profile changed, so Undo can put it back.
+    private var suggestionUndo: (spaces: [WindowID: Spaces.ID], layouts: [Spaces.ID: SpaceLayout], profile: String, lastProfile: String?)?
+
+    /// A first profile for the windows open now: their apps grouped by type onto the active
+    /// display's Desktops. Nil with nothing to arrange.
+    func suggestion() -> (desktops: [ProfileSuggestion.Desktop], profile: Profile)? {
+        guard let display = Spaces.desktops.active else { return nil }
+        let all = allWindowsWithBounds().map { (id: $0.id, app: $0.app) }
+        let counts = Dictionary(all.map { ($0.app, 1) }, uniquingKeysWith: +)
+        let apps = counts.map { (bundleID: $0.key, category: Self.category(of: $0.key), windows: $0.value) }
+        let desktops = ProfileSuggestion.suggest(apps: apps, desktops: display.spaces.count)
+        guard !desktops.isEmpty else { return nil }
+        var (profile, _) = snapshotProfile(uniqueProfileName("suggested", taken: Set(ProfileStore.all.map(\.name))))
+        profile.spaces = ProfileSuggestion.snapshots(desktops, refs: Array(SpacetileCore.WindowRef.assign(all).values),
+                                                     display: display.identity.signature)
+        profile.fullScreen = nil
+        return (desktops, profile)
+    }
+
+    /// An app's `LSApplicationCategoryType`, such as `public.app-category.developer-tools`.
+    private static func category(of bundleID: String) -> String? {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+            .flatMap { Bundle(url: $0)?.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String }
+    }
+
+    /// Saves the suggested profile and applies it, remembering where every window was for Undo.
+    func applySuggestion(_ profile: Profile) {
+        guard !isPaused else { return log.notice("suggested profile: tiling is paused") }
+        let spaces = Dictionary(allWindows().map { ($0.id, $0.space) }, uniquingKeysWith: { a, _ in a })
+        suggestionUndo = (spaces, layouts, profile.name, lastProfile)
+        save(profile, hints: [:])
+        load(profile)
+    }
+
+    /// Puts every window back on the Desktop and in the tile it had before the suggestion, and
+    /// deletes the suggested profile.
+    func undoSuggestion() {
+        guard let undo = suggestionUndo else { return }
+        suggestionUndo = nil
+        pendingPlacements = [:]
+        for (id, space) in undo.spaces where Spaces.space(of: id) != space && !Spaces.desktops.isFullScreen(space) {
+            Spaces.move(id, to: space)
+        }
+        layouts = undo.layouts.mapValues { layout in
+            var layout = layout
+            for id in layout.tree.windows + layout.floating where windows[id] == nil { layout.remove(id) }
+            return layout
+        }
+        for space in layouts.keys { apply(space) }
+        try? FileManager.default.removeItem(at: ProfileStore.directory.appending(path: profileFileName(undo.profile)))
+        lastProfile = undo.lastProfile
+        lastProfileIcon = lastProfile.flatMap { ProfileStore.named($0) }?.symbol
+        log.notice("suggested profile undone")
+        publishStatus()
     }
 
     // MARK: - Mini-map
@@ -1082,8 +1298,8 @@ final class WindowManager {
             log.error("capture \(name, privacy: .public): \(problem, privacy: .public)")
             return refuse("Can't save profile: \(problem)")
         }
-        let profile = snapshotProfile(name)
-        save(profile)
+        let (profile, hints) = snapshotProfile(name)
+        save(profile, hints: hints)
         if makeCurrent { self.makeCurrent(profile) }
     }
 
@@ -1091,12 +1307,12 @@ final class WindowManager {
     func recapture(_ profile: Profile, makeCurrent: Bool = false) {
         guard !stoppedByLicence("capture") else { return }
         var updated = profile
-        let fresh = snapshotProfile(profile.name)
+        let (fresh, hints) = snapshotProfile(profile.name)
         updated.spaces = fresh.spaces
         updated.displays = fresh.displays
         updated.spansDisplays = fresh.spansDisplays
         updated.fullScreen = fresh.fullScreen
-        save(updated)
+        save(updated, hints: hints)
         if makeCurrent { self.makeCurrent(updated) }
     }
 
@@ -1118,9 +1334,10 @@ final class WindowManager {
         publishStatus()
     }
 
-    private func save(_ profile: Profile) {
+    private func save(_ profile: Profile, hints: [String: WindowHint]) {
         do {
             try ProfileStore.save(profile)
+            ProfileHints.save(hints, for: profile.name)
             log.notice("saved profile \(profile.name, privacy: .public): \(profile.spaces.count) Spaces")
         } catch {
             log.error("saving profile \(profile.name, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
@@ -1134,10 +1351,13 @@ final class WindowManager {
         notice.flash(CGRect(x: frame.midX - 220, y: frame.midY - 60, width: 440, height: 120), as: .refused(reason), for: 3)
     }
 
-    private func snapshotProfile(_ name: String) -> Profile {
+    /// The current arrangement as a profile, and the titles and documents of the windows of apps
+    /// with more than one, to tell them apart when it's applied.
+    private func snapshotProfile(_ name: String) -> (Profile, [String: WindowHint]) {
         let withBounds = allWindowsWithBounds(fullScreen: true)
         let all = withBounds.map { (id: $0.id, app: $0.app, space: $0.space) }
         let refs = SpacetileCore.WindowRef.assign(all.map { ($0.id, $0.app) })
+        let hints = WindowHint.kept(refs: refs, live: liveHints(Array(refs.keys)))
         let desktops = Spaces.desktops
         // Each Space records its display, so a profile puts windows back on the display they came from
         let snapshots = desktops.displays.flatMap { display in
@@ -1153,9 +1373,15 @@ final class WindowManager {
         }
         let displays = desktops.displays.map { ProfileDisplay(identity: $0.identity, frame: $0.frame, desktops: $0.spaces.count) }
         let fullScreen = fullScreenSnapshots(desktops, windows: withBounds, refs: refs)
-        return Profile(name: name, display: desktops.fingerprint, displays: displays,
-                       spansDisplays: desktops.spansDisplays ? true : nil, spaces: snapshots,
-                       fullScreen: fullScreen.isEmpty ? nil : fullScreen)
+        return (Profile(name: name, display: desktops.fingerprint, displays: displays,
+                        spansDisplays: desktops.spansDisplays ? true : nil, spaces: snapshots,
+                        fullScreen: fullScreen.isEmpty ? nil : fullScreen), hints)
+    }
+
+    /// The document and title each tracked window shows now. Windows Spacetile hasn't tracked (on
+    /// Desktops not visited since launch) have no Accessibility handle, so no hint.
+    private func liveHints(_ ids: [WindowID]) -> [WindowID: WindowHint] {
+        Dictionary(uniqueKeysWithValues: ids.compactMap { id in windows[id].map { (id, WindowHint(document: $0.document, title: $0.title)) } })
     }
 
     /// Each full-screen app's Space in Mission Control order: its windows, left first. With Spaces
@@ -1195,9 +1421,11 @@ final class WindowManager {
             log.notice("profile \(profile.name, privacy: .public) desktop \(placement.snapshot.space): \(String(describing: placement.reason), privacy: .public), desktop \(placement.number) of \(placement.display?.name ?? "?", privacy: .public)")
         }
         let placed = placements.compactMap { placement in placement.space.map { (placement.snapshot, $0) } }
+        let hints = ProfileHints.load(profile.name)
+        let hinted = Set(hints.keys.compactMap { $0.split(separator: "#").first.map(String.init) })
         let live = SpacetileCore.WindowRef.match(placed.flatMap { snapshot, target in snapshot.windows.map { ($0, Optional(target)) } }
                                                      + (profile.fullScreen ?? []).flatMap(\.windows).map { ($0, nil) },
-                                                 to: all)
+                                                 to: all, hints: hints, live: liveHints(all.filter { hinted.contains($0.app) }.map(\.id)))
         let unplaced = placements.filter { $0.space == nil }
         if !unplaced.isEmpty { onProfileWarning(profile, unplaced) }
         var touched = Set<Spaces.ID>()
@@ -1245,6 +1473,7 @@ final class WindowManager {
             unlisted.forEach { $0.hide() }
         }
         log.notice("loaded profile \(profile.name, privacy: .public); \(self.pendingPlacements.values.joined().count) windows to launch")
+        Diagnostics.record(JournalEntry(at: Date(), kind: .change, detail: "applied a profile, \(pendingPlacements.values.joined().count) windows to launch"))
         restoreFullScreen(profile.fullScreen ?? [], of: profile, live: live) {
             if let show = profile.show { Spaces.switchTo(space: show) }
             self.publishStatus()
@@ -1322,26 +1551,14 @@ final class WindowManager {
     /// tile waiting for their app, which the app's next window on this Space fills, however much
     /// later it turns up. Windows already on the Space that the profile doesn't mention stay.
     private func restore(_ snapshot: SpaceSnapshot, on space: Spaces.ID, live: [SpacetileCore.WindowRef: WindowID]) {
-        let resolve = { (ref: SpacetileCore.WindowRef) in live[ref].flatMap { self.windows[$0] != nil ? $0 : nil } }
-        var restored = SpaceLayout(snapshot: snapshot, resolve: resolve)
-        // The profile's shape stands; windows added from here on follow the algorithms
-        restored.tiling = tiling
-        restored.stacking = stacking
         // The trace for profile problems: each ref placed, or waiting and why
         let trace = snapshot.windows.map { ref -> String in
-            if let id = resolve(ref) { return "\(ref.app)#\(ref.index)=\(id)" }
+            if let id = live[ref], windows[id] != nil { return "\(ref.app)#\(ref.index)=\(id)" }
             return "\(ref.app)#\(ref.index) waits (\(live[ref] == nil ? "not open" : "not tracked yet"))"
         }
         log.notice("restore desktop \(Spaces.number(of: space) ?? 0): \(trace.joined(separator: ", "), privacy: .public)")
-        let (bounds, spacing) = tileArea(for: space)
-        let existing = layouts[space]
-        for id in existing?.tree.windows ?? [] where !restored.contains(id) {
-            restored.add(id, app: windows[id]?.bundleID, beside: nil, in: bounds, gap: spacing.gap, minimumSizes: minimumSizes)
-        }
-        for id in existing?.floating ?? [] where !restored.contains(id) {
-            restored.add(id, beside: nil, in: bounds, gap: spacing.gap, floating: true)
-        }
-        layouts[space] = restored
+        desk.restore(snapshot, on: space, live: live, tracked: { self.windows[$0] != nil }, apps: { self.windows[$0]?.bundleID },
+                     tiling: tiling, stacking: stacking, system: system)
         apply(space)
     }
 
@@ -1364,36 +1581,37 @@ final class WindowManager {
     }
 
     private func untrack(_ id: WindowID) {
+        if layoutSpace(of: id) != nil { journal("closed or left", id) }
+        forget(id)
+        removeFromLayouts(id)
+    }
+
+    /// Stops tracking a window but leaves its tile, for a closed tab whose tile waits for the next tab.
+    private func forget(_ id: WindowID) {
         windows[id] = nil
         minimumSizes[id] = nil
         written[id] = nil
         beforeNativeTile[id] = nil
         movedByOthers.remove(id)
-        removeFromLayouts(id)
+        tabbed.remove(id)
+        fights.forget(id)
     }
 
     private func removeFromLayouts(_ id: WindowID) {
-        for (space, layout) in layouts where layout.contains(id) {
-            layouts[space]?.remove(id)
-            if lastFocusedTiled[space] == id { lastFocusedTiled[space] = nil }
-            apply(space)
-        }
+        desk.remove(id).forEach { apply($0) }
     }
 
     fileprivate func handle(_ notification: String, element: AXUIElement) {
         switch notification {
         case kAXWindowCreatedNotification:
-            AXWindow(element, pid: element.pid).map { track($0, applyingRules: true) }
+            AXWindow(element, pid: element.pid).map { track($0, applyingRules: true, created: true) }
         case kAXUIElementDestroyedNotification:
             // A destroyed element can't report its window number, so match the stored handle
-            windows.values.first { CFEqual($0.element, element) }.map { untrack($0.id) }
+            windows.values.first { CFEqual($0.element, element) }.map(closed)
         case kAXWindowMiniaturizedNotification:
             windows.values.first { CFEqual($0.element, element) }.map { window in
                 // Restoring it puts it back in this tile while a neighbour is still there
-                if let space = layoutSpace(of: window.id), let slot = layouts[space]?.slot(of: window.id) {
-                    savedSlots[window.id] = (window.pid, space, slot)
-                }
-                removeFromLayouts(window.id)
+                desk.minimised(window.id, app: window.pid).forEach { apply($0) }
             }
         case kAXWindowDeminiaturizedNotification:
             windows.values.first { CFEqual($0.element, element) }.map { layoutIfTileable($0) }
@@ -1403,7 +1621,9 @@ final class WindowManager {
             // The app's own main window, front or not: selecting a tab changes it. The old tab
             // leaves its Space a moment after
             if let window = AXWindow(element, pid: element.pid) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.followTabs(to: window) }
+                for delay in TabHandover.looks {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.followTabs(to: window) }
+                }
             }
             focusChanged()
         default:
@@ -1431,7 +1651,7 @@ final class WindowManager {
             launching = false
         }
         // A window leaving full screen can still report it while the Space slides back; look again
-        let leaving = fullScreenPIDs.union(savedSlots.values.map(\.pid))
+        let leaving = fullScreenPIDs.union(desk.saved.values.map(\.app))
         fullScreenPIDs = []
         for pid in leaving {
             for delay in [0.5, 1.5] {
@@ -1492,7 +1712,7 @@ final class WindowManager {
                 // keep its slot: leaving full screen changes Space, which tracks it again and puts it back
                 guard Spaces.number(of: actual) != nil else {
                     log.notice("window \(id) went full screen, no longer tiled")
-                    if let pid = windows[id]?.pid, let slot = layout.slot(of: id) { savedSlots[id] = (pid, space, slot) }
+                    if let pid = windows[id]?.pid, let slot = layout.slot(of: id) { desk.saved[id] = Desk.Saved(app: pid, space: space, slot: slot) }
                     untrack(id)
                     continue
                 }
@@ -1524,32 +1744,56 @@ final class WindowManager {
 
     /// Native window tabs share one frame, and only the selected tab is on a Space. A laid-out window
     /// of the focused app that has left every Space without being minimised or hidden is a tab
-    /// switched away from or merged into a group. The focused window takes the first such tile and
-    /// any others close.
+    /// switched away from or merged into a group; a tabbed window that just closed is a tab closed.
+    /// `TabHandover` decides which tile the focused window takes. Runs a few times after each focus
+    /// change, since slow apps take a while to take the old tab off its Space.
     private func followTabs(to focused: AXWindow) {
-        var replaced = false
-        for (space, layout) in layouts {
-            let away = (layout.tree.windows + layout.floating).filter {
-                $0 != focused.id && windows[$0]?.pid == focused.pid && Spaces.space(of: $0) == nil
-            }
-            // A tab Spacetile hasn't seen (it only lists the selected one) joins in the old tab's place
-            guard !away.isEmpty, windows[focused.id] != nil || register(focused) else { continue }
-            for id in away {
-                if replaced {
-                    layouts[space]?.remove(id)
-                } else {
-                    for other in layouts.keys where other != space && layouts[other]?.contains(focused.id) == true {
-                        layouts[other]?.remove(focused.id)
-                        apply(other)
-                    }
-                    log.notice("window \(focused.id) is the selected tab now, in \(id)'s place")
-                    layouts[space]?.replace(id, with: focused.id)
-                    replaced = true
-                }
-                if lastFocusedTiled[space] == id { lastFocusedTiled[space] = nil }
-            }
-            apply(space)
+        if focused.hasTabs { tabbed.insert(focused.id) } else { tabbed.remove(focused.id) }
+        let away = desk.away(app: focused.pid, except: focused.id, windows: windows.mapValues(\.pid), system: system)
+        let decisions = tabs.selected(tabWindow(focused, frame: focused.frame), laidOut: layoutSpace(of: focused.id) != nil, away: away)
+        guard !decisions.isEmpty else { return }
+        // A tab Spacetile hasn't seen (it only lists the selected one) joins in the old tab's place
+        guard windows[focused.id] != nil || register(focused) else { return }
+        perform(decisions)
+    }
+
+    /// A tracked window closed. A laid-out window that had other tabs keeps its tile for a moment,
+    /// for the tab selected after it.
+    private func closed(_ window: AXWindow) {
+        guard layoutSpace(of: window.id) != nil else { return untrack(window.id) }
+        let decisions = tabs.closed(tabWindow(id: window.id, pid: window.pid), hadTabs: tabbed.contains(window.id), now: Date())
+        forget(window.id)
+        if decisions.isEmpty { log.notice("window \(window.id) closed with tabs open: holding its tile for the next tab") }
+        perform(decisions)
+    }
+
+    /// Carries out what `TabHandover` decided, and wakes it again for whatever is still waiting.
+    private func perform(_ decisions: [TabHandover.Decision]) {
+        for case let .replace(old, new) in decisions {
+            log.notice("window \(new) is the selected tab now, in \(old)'s place")
+            journal("selected tab took over from \(old)", new, app: windows[new]?.bundleID)
         }
+        let (changed, added) = desk.perform(decisions)
+        changed.forEach { apply($0) }
+        for id in added { windows[id].map { layoutIfTileable($0, applyingRules: true) } }
+        tabSettle?.cancel()
+        guard let deadline = tabs.nextDeadline else { return }
+        let work = DispatchWorkItem { MainActor.assumeIsolated { self.perform(self.tabs.settle(now: Date())) } }
+        tabSettle = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSinceNow) + 0.01, execute: work)
+    }
+
+    /// An app's laid-out windows, at the frames Spacetile last gave them.
+    private func laidOutWindows(of pid: pid_t) -> [TabHandover.Window] {
+        desk.laidOut(app: pid, windows: windows.mapValues(\.pid), system: system)
+    }
+
+    private func tabWindow(id: WindowID, pid: pid_t) -> TabHandover.Window {
+        TabHandover.Window(id: id, app: pid, frame: written[id]?.frame ?? windows[id]?.frame)
+    }
+
+    private func tabWindow(_ window: AXWindow, frame: CGRect?) -> TabHandover.Window {
+        TabHandover.Window(id: window.id, app: window.pid, frame: frame)
     }
 
     /// Redraws the menu-bar item for whichever display is active now, and again shortly after:
@@ -1593,9 +1837,7 @@ final class WindowManager {
     // MARK: - Applying layouts
 
     /// A Space's layout, created with its Space's default mode on first use.
-    private func layout(for space: Spaces.ID) -> SpaceLayout {
-        layouts[space] ?? SpaceLayout(mode: spaceRules.layout(forSpace: Spaces.number(of: space)), tiling: tiling, stacking: stacking)
-    }
+    private func layout(for space: Spaces.ID) -> SpaceLayout { desk.layout(for: space) }
 
     /// Writes every tiled window's frame, then reads frames back. A window that stayed larger than
     /// its tile reveals its minimum size; the layout is then re-normalised (stacking it) and rewritten.
@@ -1618,6 +1860,7 @@ final class WindowManager {
             animated = false
             guard learning, learnMinimumSizes(from: frames, within: bounds) else { break }
         }
+        if learning { centreUndersized(layouts[space]!.frames(in: bounds, gap: spacing.gap), skipping: skipped) }
         // One preselect hint at a time, for the display with the menu bar
         if space == Spaces.active {
             publishStatus()
@@ -1631,6 +1874,8 @@ final class WindowManager {
     }
 
     private func write(_ frames: [WindowID: CGRect], animated: Bool = false) {
+        // A window whose app keeps moving it back keeps its place in the layout but isn't moved
+        let frames = frames.filter { !fights.isStopped($0.key) }
         let pids = Set(frames.keys.compactMap { windows[$0]?.pid })
         // Apps with AXEnhancedUserInterface on (set by assistive tools) animate every frame change
         let enhanced = pids.filter { AXUIElementCreateApplication($0).value(of: "AXEnhancedUserInterface") == true }
@@ -1663,6 +1908,26 @@ final class WindowManager {
         }
     }
 
+    /// A window that stayed smaller than its tile, such as one keeping a fixed aspect ratio or a
+    /// maximum size, sits in the middle of the tile rather than in its corner.
+    private func centreUndersized(_ targets: [WindowID: CGRect], skipping skipped: WindowID?) {
+        for (id, target) in targets where id != skipped {
+            guard let window = windows[id], let actual = window.frame, actual.isSmaller(than: target),
+                  actual.width <= target.width + 1, actual.height <= target.height + 1 else { continue }
+            let centred = target.centring(actual.size)
+            guard abs(centred.minX - actual.minX) > 1 || abs(centred.minY - actual.minY) > 1 else { continue }
+            window.setOrigin(centred.origin)
+            written[id] = (centred, Date())
+        }
+    }
+
+    /// Whether a window floats before any command: by a float rule, or by `WindowKind`.
+    private func floatsByDefault(_ window: AXWindow) -> Bool {
+        if floatRules.floats(app: window.appName, title: window.title) { return true }
+        if case .float = WindowKind.classify(window.traits, tiles: floatRules.tiles(app: window.appName, bundleID: window.bundleID)) { return true }
+        return false
+    }
+
     /// Returns whether any window revealed a minimum size larger than what was known.
     private func learnMinimumSizes(from targets: [WindowID: CGRect], within area: CGRect) -> Bool {
         var learned = false
@@ -1686,6 +1951,16 @@ final class WindowManager {
         AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), "AXEnhancedUserInterface" as CFString, on as CFBoolean)
     }
 
+    /// For `LiveWindowSystem`: where a Space's tiles go.
+    func area(of space: Spaces.ID) -> (bounds: CGRect, gap: CGFloat, ratio: Double) {
+        let (bounds, spacing) = tileArea(for: space)
+        return (bounds, spacing.gap, spacing.ratio)
+    }
+
+    /// For `LiveWindowSystem`: the frame Spacetile last gave a window, or where it is now. Tabs of
+    /// one group share the frame Spacetile wrote, even after the old tab has left its Space.
+    func lastFrame(of id: WindowID) -> CGRect? { written[id]?.frame ?? windows[id]?.frame }
+
     /// The visible frame of the display showing `space`, in AX coordinates (top-left origin), inset by padding.
     private func tileArea(for space: Spaces.ID) -> (bounds: CGRect, spacing: Spacing) {
         let screen = Spaces.screen(of: space) ?? NSScreen.screens[0]
@@ -1702,6 +1977,77 @@ final class WindowManager {
         return CGRect(x: visible.minX, y: primaryHeight - visible.maxY, width: visible.width, height: visible.height)
     }
 
+    // MARK: - Diagnostics
+
+    /// A window as the journal records it: app, number, Desktop and frame, never its title.
+    private func journalWindow(_ id: WindowID, app: String? = nil, frame: CGRect? = nil) -> JournalEntry.Window {
+        let space = layoutSpace(of: id)
+        return JournalEntry.Window(id: id, app: app ?? windows[id]?.bundleID ?? "?", desktop: space.flatMap(Spaces.number(of:)),
+                                   frame: frame ?? written[id]?.frame, floating: space.flatMap { layouts[$0]?.floating.contains(id) })
+    }
+
+    private func journal(_ detail: String, _ id: WindowID, app: String? = nil) {
+        Diagnostics.record(JournalEntry(at: Date(), kind: .change, detail: detail, window: journalWindow(id, app: app)))
+    }
+
+    private func snapshotWindows() -> [JournalEntry.Window] {
+        let bounds = Self.windowBounds()
+        return layouts.values.flatMap { $0.tree.windows + Array($0.floating) }.filter { windows[$0] != nil }
+            .map { journalWindow($0, frame: bounds[$0]) }
+    }
+
+    /// `wrong`: marks the journal, records where every window is, and says how to report it.
+    func markWrong() {
+        let now = Date()
+        Diagnostics.record(JournalEntry(at: now, kind: .mark))
+        Diagnostics.record(JournalEntry(at: now, kind: .snapshot, windows: snapshotWindows()))
+        lastSnapshot = now
+        writeDebugState()
+        log.notice("marked the journal: something looks wrong")
+        notice.flash(Spaces.desktops.active.map { CGRect(x: $0.frame.midX - 220, y: $0.frame.midY - 60, width: 440, height: 120) } ?? .zero,
+                     as: .hint("Noted. Save a report from the menu bar, or run spacetile doctor"), for: 3)
+    }
+
+    /// Writes `state.json` for `spacetile debug`.
+    private func writeDebugState() {
+        let desktops = layouts.compactMap { space, layout -> DebugState.Desktop? in
+            guard let number = Spaces.number(of: space) else { return nil }
+            let ids = (layout.tree.windows + layout.floating.sorted()).filter { windows[$0] != nil }
+            return DebugState.Desktop(desktop: number, mode: layout.mode.rawValue, windows: ids.map { journalWindow($0) })
+        }.sorted { $0.desktop < $1.desktop }
+        Diagnostics.write(DebugState(at: Date(), paused: isPaused, desktops: desktops,
+                                     notRetiled: fights.stopped.sorted().map { journalWindow($0) },
+                                     waitingForTabs: tabs.waiting, secureInput: SecureInputWatch.shared.hold.map { $0.app ?? "unknown app" }))
+    }
+
+    /// Once a second: journals laid-out windows that have sat away from where Spacetile put them for
+    /// 3 seconds, and a snapshot every 30 minutes. Skipped while anything is meant to be moving.
+    private func checkArrangement() {
+        let now = Date()
+        if now.timeIntervalSince(lastSnapshot) > 1800 {
+            lastSnapshot = now
+            Diagnostics.record(JournalEntry(at: now, kind: .snapshot, windows: snapshotWindows()))
+        }
+        guard !isPaused, !displaysUnsettled, !launching, NSEvent.pressedMouseButtons == 0 else { return }
+        let bounds = Self.windowBounds()
+        var problems: [WindowID: String?] = [:]
+        for space in Spaces.desktops.visible {
+            guard let layout = layouts[space], layout.mode != .float else { continue }
+            for id in layout.tree.windows where windows[id] != nil && !tabs.isWaiting(id) && !fights.isStopped(id) {
+                // Only frames Spacetile wrote a while ago: just after a write, the app may still be moving
+                guard let expected = written[id], now.timeIntervalSince(expected.at) > 1 else { continue }
+                problems[id] = DisagreementWatch.problem(expected: expected.frame, actual: bounds[id],
+                                                         expectedDesktop: Spaces.number(of: space),
+                                                         actualDesktop: Spaces.space(of: id).flatMap(Spaces.number(of:)))
+            }
+        }
+        for (id, problem) in disagreements.observe(problems, now: now) {
+            log.notice("window \(id) \(problem, privacy: .public) for 3 s: journalled")
+            Diagnostics.record(JournalEntry(at: now, kind: .disagreement, detail: problem,
+                                            window: journalWindow(id, frame: bounds[id]), expected: written[id]?.frame))
+        }
+    }
+
     // MARK: - macOS tiling
 
     /// Something other than Spacetile moved or resized a managed window: maybe macOS's own tiling
@@ -1710,7 +2056,7 @@ final class WindowManager {
     /// Fill & Arrange moves several windows one after another, then are read together.
     private func movedByOther(_ window: AXWindow) {
         guard adoptsNativeTiling, !isPaused, !displaysUnsettled, NSEvent.pressedMouseButtons == 0,
-              layoutSpace(of: window.id) != nil, let frame = window.frame, !FullScreen.isOn(window) else { return }
+              layoutSpace(of: window.id) != nil, !fights.isStopped(window.id), let frame = window.frame, !FullScreen.isOn(window) else { return }
         if let last = written[window.id], Self.close(last.frame, frame, within: 2) { return }
         movedByOthers.insert(window.id)
         nativeSettle?.cancel()
@@ -1782,7 +2128,10 @@ final class WindowManager {
         let recent = ids.contains { Date().timeIntervalSince(written[$0]?.at ?? .distantPast) < 0.5 }
         guard layout.mode == .bsp else {
             // Stack Spaces keep every window full size; float Spaces leave windows where they are
-            if layout.mode == .stack, !recent { apply(space) }
+            if layout.mode == .stack {
+                if noteReverts(frames, on: space) { return }
+                if !recent { apply(space) }
+            }
             return
         }
         let visible = visibleArea(for: space)
@@ -1821,6 +2170,8 @@ final class WindowManager {
                     // Return to Previous Size: back to the tile it had before macOS tiled it
                     log.notice("\(id) returned to its previous size on desktop \(desktop): restore")
                     if layout.zoomed == id { layout.toggleZoom(id) } else { layout.restore(in: bounds) }
+                } else if noteReverts([id: frame], on: space) {
+                    continue
                 } else if recent {
                     continue
                 } else {
@@ -1833,6 +2184,39 @@ final class WindowManager {
             layouts[space] = layout
             apply(space)
         }
+    }
+
+    /// Counts moves that undid the frame Spacetile wrote. Returns whether one of them made Spacetile
+    /// stop retiling its window, which is then left where its app put it.
+    private func noteReverts(_ frames: [WindowID: CGRect], on space: Spaces.ID) -> Bool {
+        var stoppedAny = false
+        for (id, frame) in frames {
+            guard let wrote = written[id]?.frame, FrameFights.isRevert(wrote: wrote, now: frame),
+                  fights.reverted(id, now: Date()), let window = windows[id] else { continue }
+            stoppedAny = true
+            log.notice("window \(id) \(window.appName, privacy: .public) keeps moving back: no longer retiling it")
+            Diagnostics.record(JournalEntry(at: Date(), kind: .stopped, window: journalWindow(id, frame: frame)))
+            notice.flash(frame, as: .refused("\(window.appName) keeps moving this window, so Spacetile left it there. Retile to try again"), for: 4)
+            writeDebugState()
+            publishStatus()
+        }
+        return stoppedAny
+    }
+
+    /// Floats the windows of `app` Spacetile stopped retiling, for when a float rule is added for it.
+    func floatNotRetiled(app: String) {
+        for id in fights.stopped where windows[id]?.appName == app {
+            guard let space = layoutSpace(of: id), layouts[space]?.tree.contains(id) == true else { continue }
+            layouts[space]?.toggleFloat(id, beside: nil, in: tileArea(for: space).bounds)
+            fights.forget(id)
+            apply(space)
+        }
+        writeDebugState()
+    }
+
+    /// Apps with a window Spacetile stopped retiling, for the menu-bar panel to offer a float rule.
+    var appsNotRetiled: [String] {
+        Array(Set(fights.stopped.compactMap { windows[$0]?.appName })).sorted()
     }
 
     private static func close(_ a: CGRect, _ b: CGRect, within tolerance: CGFloat) -> Bool {
@@ -1873,4 +2257,17 @@ extension AXUIElement {
         AXUIElementGetPid(self, &pid)
         return pid
     }
+}
+
+/// `WindowSystem` answered by macOS: SkyLight for Spaces, Accessibility for frames.
+final class LiveWindowSystem: WindowSystem {
+    private unowned let manager: WindowManager
+
+    init(manager: WindowManager) { self.manager = manager }
+
+    var now: Date { Date() }
+    func space(of window: WindowID) -> Int? { Spaces.space(of: window) }
+    func frame(of window: WindowID) -> CGRect? { manager.lastFrame(of: window) }
+    func area(of space: Int) -> (bounds: CGRect, gap: CGFloat, ratio: Double) { manager.area(of: space) }
+    func move(_ window: WindowID, to space: Int) { Spaces.move(window, to: space) }
 }

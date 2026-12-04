@@ -115,6 +115,7 @@ private struct SpacesSection: View {
         Section {
             row("Switch to Space", command: "space")
             row("Send to Space", command: "send")
+            row("Send Tab to Space", command: "send tab")
         } header: {
             Label("Spaces", systemImage: "rectangle.3.group")
         }
