@@ -12,7 +12,7 @@ final class MiniMap {
     private let hosting: NSHostingView<MiniMapView>
     private weak var button: NSStatusBarButton?
     private let outsideClicks = OutsideClicks()
-    private var activation: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
 
     init(manager: WindowManager, licence: Licence, captureLayout: @escaping () -> Void, editProfiles: @escaping () -> Void,
          openSettings: @escaping () -> Void, openLicence: @escaping () -> Void, showWelcome: @escaping () -> Void, openSpaces: @escaping () -> Void,
@@ -55,24 +55,37 @@ final class MiniMap {
         watchForDismissal()
     }
 
+    /// Unconditional: on a full-screen Space the window server can keep showing the panel after
+    /// AppKit counts it hidden, and an `isVisible` guard here left it stuck on screen.
     func close() {
-        guard panel.isVisible else { return }
-        outsideClicks.stop()
-        activation.map(NSWorkspace.shared.notificationCenter.removeObserver)
-        activation = nil
+        stopWatching()
         panel.orderOut(nil)
         button?.highlight(false)
     }
 
     /// A click in another app, or in one of Spacetile's windows outside the panel (except the
-    /// menu-bar item, which toggles it), or another app coming forward closes the panel.
+    /// menu-bar item, which toggles it), another app coming forward, or a Space switch closes the panel.
     private func watchForDismissal() {
+        stopWatching()
         outsideClicks.start(inside: [panel, button?.window].compactMap { $0 }) { [weak self] in self?.close() }
-        activation = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            guard app?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
-            MainActor.assumeIsolated { self?.close() }
-        }
+        let center = NSWorkspace.shared.notificationCenter
+        observers = [
+            center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard app?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+                MainActor.assumeIsolated { self?.close() }
+            },
+            // Left open across a switch, the panel can strand on a full-screen Space
+            center.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.close() }
+            },
+        ]
+    }
+
+    private func stopWatching() {
+        outsideClicks.stop()
+        observers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
+        observers = []
     }
 }
 
