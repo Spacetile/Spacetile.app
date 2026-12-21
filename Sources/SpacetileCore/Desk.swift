@@ -73,6 +73,13 @@ import Foundation
         return spaces
     }
 
+    /// Laid-out windows `alive` says are gone, so their tiles can close up: a quit or close macOS
+    /// never reported would otherwise hold its tile for good. A closed tab holding its tile for the
+    /// next tab isn't gone yet.
+    public func gone(alive: (WindowID) -> Bool) -> [WindowID] {
+        layouts.values.flatMap { $0.tree.windows + $0.floating }.filter { !alive($0) && !tabs.isWaiting($0) }
+    }
+
     /// A window minimised (or gone full screen): it leaves the tiling, and its slot is kept so
     /// restoring it puts it back while a neighbour is still there.
     @discardableResult

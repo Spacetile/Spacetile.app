@@ -903,6 +903,21 @@ final class WindowManager {
         observers[pid] = nil
         desk.saved = desk.saved.filter { $0.value.app != pid }
         for window in windows.values where window.pid == pid { untrack(window.id) }
+        removeGone()
+    }
+
+    /// Closes up tiles of windows whose app has quit or that Spacetile no longer tracks. macOS
+    /// doesn't always report a quit or close, and nothing else would ever free their tiles.
+    private func removeGone() {
+        let gone = desk.gone { id in windows[id].map { NSRunningApplication(processIdentifier: $0.pid) != nil } == true }
+        for id in gone {
+            log.notice("window \(id) is gone without macOS saying so: closing up its tile")
+            if let pid = windows[id]?.pid {
+                observers[pid] = nil
+                desk.saved = desk.saved.filter { $0.value.app != pid }
+            }
+            untrack(id)
+        }
     }
 
     /// Attaches the app observer if missing, then picks up any of its windows on the current Space.
@@ -2020,7 +2035,7 @@ final class WindowManager {
                                      waitingForTabs: tabs.waiting, secureInput: SecureInputWatch.shared.hold.map { $0.app ?? "unknown app" }))
     }
 
-    /// Once a second: journals laid-out windows that have sat away from where Spacetile put them for
+    /// Once a second: closes up tiles of windows gone unreported, journals laid-out windows that have sat away from where Spacetile put them for
     /// 3 seconds, and a snapshot every 30 minutes. Skipped while anything is meant to be moving.
     private func checkArrangement() {
         let now = Date()
@@ -2029,6 +2044,7 @@ final class WindowManager {
             Diagnostics.record(JournalEntry(at: now, kind: .snapshot, windows: snapshotWindows()))
         }
         guard !isPaused, !displaysUnsettled, !launching, NSEvent.pressedMouseButtons == 0 else { return }
+        removeGone()
         let bounds = Self.windowBounds()
         var problems: [WindowID: String?] = [:]
         for space in Spaces.desktops.visible {

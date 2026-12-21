@@ -101,6 +101,17 @@ import Testing
         #expect(desk.layouts[1]?.tree.windows == [2])
     }
 
+    @Test func aWindowGoneUnreportedIsFoundButAClosedTabWaitingIsNot() {
+        let system = FakeWindowSystem()
+        var desk = desk([1, 2, 3], system: system)
+        // 1's app quit without a notification; 2 is a closed tab holding its tile for the next
+        _ = desk.tabs.closed(.init(id: 2, app: 7, frame: system.frames[2]), hadTabs: true, now: system.now)
+        let gone = desk.gone { $0 == 3 }
+        #expect(gone == [1])
+        for id in gone { desk.remove(id) }
+        #expect(desk.layouts[1]?.tree.windows == [2, 3])
+    }
+
     @Test func restoringAMinimisedWindowPutsItBackInItsSlot() {
         let system = FakeWindowSystem()
         var desk = desk([1, 2, 3], system: system)
