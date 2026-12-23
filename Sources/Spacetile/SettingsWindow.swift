@@ -114,6 +114,9 @@ final class SettingsWindow {
     /// Called when config.json changes underneath an open window.
     func configChanged() { model.refresh() }
 
+    /// Keeps the reserved edges' command overrides and warnings in view as they change.
+    func statusChanged(_ status: WindowManager.Status) { model.status = status }
+
     private func select(_ tag: String) {
         guard let index = Self.panes.firstIndex(where: { $0.tag == tag }) else { return }
         if panes.selectedTabViewItemIndex == index { selected(tag) } else { panes.selectedTabViewItemIndex = index }
@@ -275,6 +278,8 @@ enum DockPresence {
     /// Displays with their own Desktops, to label a Desktop on one alone. Empty with one display, or
     /// when Spaces span displays and share their labels.
     var labelDisplays: [DisplaySpaces] = []
+    /// Every connected display, for reserving its edges.
+    var displays: [DisplaySpaces] = []
     /// Development aid (`spacetile-ctl spaces-override N`): pretend there are N Spaces.
     static var spaceCountOverride: Int?
 
@@ -308,6 +313,7 @@ enum DockPresence {
         spaceCount = Self.spaceCountOverride ?? Spaces.mostDesktops
         let desktops = Spaces.desktops
         labelDisplays = desktops.spansDisplays || desktops.displays.count < 2 ? [] : desktops.displays
+        displays = desktops.displays
         checks = SetupCheck.all(spaceCount: spaceCount)
         (profiles, profileProblems) = ProfileStore.load()
         // Keeps the menu-bar item's profile icon and name in step with edits
@@ -527,6 +533,9 @@ enum DockPresence {
     // MARK: Profiles
 
     func load(_ profile: Profile) { manager.perform(.load(profile.name)) }
+
+    /// Drops the `reserve` command's edges on the display with `signature`.
+    func clearReserveOverride(_ signature: String) { manager.perform(.clearReserved(display: signature)) }
 
     func capture() {
         manager.perform(.capture((NSScreen.main?.localizedName ?? "profile").lowercased()))
@@ -1419,6 +1428,7 @@ struct GeneralTab: View {
                 Text("Leave padding and gap empty for automatic spacing: 10 pt on wide displays, 5 pt on narrow ones.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            ReservedEdgesSection(model: model)
             CommandLineSettings()
             Section("Configuration") {
                 LabeledContent("Config file") {
@@ -1462,6 +1472,66 @@ struct OpacitySlider: View {
                 Text((dragged ?? value).formatted(.percent.precision(.fractionLength(0))))
                     .monospacedDigit().frame(width: 40, alignment: .trailing)
             }
+        }
+    }
+}
+
+/// Room kept free along a display's edges for a bar or sidebar, saved by display signature.
+struct ReservedEdgesSection: View {
+    @Bindable var model: SettingsModel
+    /// The display being edited, by signature; nil is the first one.
+    @State private var selected: String?
+
+    /// Twins share a name, so each gets its number in the arrangement.
+    private func name(of display: DisplaySpaces) -> String {
+        display.identity.twin.map { "\(display.name) \($0)" } ?? display.name
+    }
+
+    private func points(_ edges: ReservedEdges) -> String {
+        ReservedEdges.Side.allCases.compactMap { side in edges[side].map { "\(side.rawValue) \($0.formatted())" } }.joined(separator: ", ")
+    }
+
+    var body: some View {
+        let display = model.displays.first { $0.identity.signature == selected } ?? model.displays.first
+        Section {
+            if let display {
+                let signature = display.identity.signature
+                if model.displays.count > 1 {
+                    Picker("Display", selection: Binding(get: { signature }, set: { selected = $0 })) {
+                        ForEach(model.displays, id: \.identity.signature) { Text(name(of: $0)).tag($0.identity.signature) }
+                    }
+                }
+                ForEach(ReservedEdges.Side.allCases, id: \.self) { side in
+                    NumberField(title: side.rawValue.capitalized,
+                                value: Binding(get: { model.settings.reservedEdges(on: display.identity)[side] },
+                                               set: { value in
+                                                   var edges = model.settings.reservedEdges(on: display.identity)
+                                                   edges[side] = value
+                                                   model.settings.setReservedEdges(edges, on: signature)
+                                                   model.save()
+                                               }),
+                                range: 0...10_000, placeholder: "0 pt")
+                        // A new display or side needs the field's text read afresh
+                        .id("\(signature) \(side)")
+                }
+                if let override = model.status.reserveOverrides[signature] {
+                    LabeledContent {
+                        Button("Clear") { model.clearReserveOverride(signature) }
+                    } label: {
+                        Text("Set by command: \(points(override)), until Spacetile quits")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if model.status.crampedDisplays.contains(display.name) {
+                    Label("These leave less than \(Int(ReservedEdges.minimumLeft)) pt to tile, so they're ignored.", systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            }
+        } header: {
+            Text("Reserved edges")
+        } footer: {
+            Text("Room kept free along a display's edges for a bar or sidebar, on every Space, before padding. Apps can set it with \"spacetile reserve top 44\" until Spacetile quits.")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 }

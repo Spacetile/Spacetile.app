@@ -26,6 +26,10 @@ final class WindowManager {
         /// The profile applied, or saved from the mini-map, last, and its icon.
         var profile: String?
         var profileIcon: String?
+        /// `reserve` commands' edges by display signature, for Settings.
+        var reserveOverrides: [String: ReservedEdges] = [:]
+        /// Displays whose reserved edges would leave too little to tile, so are ignored.
+        var crampedDisplays: [String] = []
     }
 
     struct DisplayIndex {
@@ -326,7 +330,7 @@ final class WindowManager {
         animatesWindows = settings.animatesWindows
         fullScreenApps = settings.fullScreenRules
         let spacingChanged = spacingSettings.padding != settings.padding || spacingSettings.gap != settings.gap
-            || spacingSettings.usesSpacing != settings.usesSpacing
+            || spacingSettings.usesSpacing != settings.usesSpacing || spacingSettings.reserve != settings.reserve
         highlight.showsBorder = settings.showsActiveBorder
         highlight.dims = settings.dimsInactive
         highlight.borderColor = settings.borderColor.flatMap(NSColor.init(hex:))
@@ -373,6 +377,12 @@ final class WindowManager {
             return pauseChanged()
         }
         if command == .markWrong { return markWrong() }
+        // Kept while paused too, so a bar's size is right when tiling resumes
+        switch command {
+        case let .reserve(display, side, points): return reserve(on: display) { $0[side] = points }
+        case .clearReserved(let display): return reserve(on: display) { $0 = ReservedEdges() }
+        default: break
+        }
         guard !isPaused else { return log.notice("\(command.text, privacy: .public): paused") }
         switch command {
         case .retile:
@@ -476,7 +486,7 @@ final class WindowManager {
         case .popIn: layout.popIn()
         case .toggleSplit: layout.toggleSplit(of: focused.id)
         case .retile, .focusSpace, .capture, .load, .stepSpace, .lastSpace, .togglePause, .openSettings, .focusDisplay,
-             .toggleFullScreen, .fullScreenPair, .stepFullScreen, .toggle, .markWrong: break
+             .toggleFullScreen, .fullScreenPair, .stepFullScreen, .toggle, .markWrong, .reserve, .clearReserved: break
         }
         switch command {
         case .place, .resize, .restore: break
@@ -1845,7 +1855,14 @@ final class WindowManager {
                             desktops.isFullScreen(space) ? .fullScreen
                                 : .desktop(occupied: occupancy.spaces.indices.contains(index) && occupancy.spaces[index])
                         },
-                        profile: lastProfile, profileIcon: lastProfile == nil ? nil : lastProfileIcon)
+                        profile: lastProfile, profileIcon: lastProfile == nil ? nil : lastProfileIcon,
+                        reserveOverrides: reserveOverrides,
+                        // Only the size matters here, so the visible frame needn't be in AX coordinates
+                        crampedDisplays: desktops.displays.compactMap { display in
+                            let edges = reservedEdges(on: display.identity)
+                            guard !edges.isEmpty, let visible = Spaces.screen(id: display.id)?.visibleFrame else { return nil }
+                            return edges.reserving(from: visible) == nil ? display.name : nil
+                        })
         onStatusChange(status)
     }
 
@@ -1976,11 +1993,37 @@ final class WindowManager {
     /// one group share the frame Spacetile wrote, even after the old tab has left its Space.
     func lastFrame(of id: WindowID) -> CGRect? { written[id]?.frame ?? windows[id]?.frame }
 
-    /// The visible frame of the display showing `space`, in AX coordinates (top-left origin), inset by padding.
+    /// The visible frame of the display showing `space`, in AX coordinates (top-left origin), less
+    /// its reserved edges, inset by padding.
     private func tileArea(for space: Spaces.ID) -> (bounds: CGRect, spacing: Spacing) {
         let screen = Spaces.screen(of: space) ?? NSScreen.screens[0]
         let spacing = spacingSettings.spacing(forDisplayWidth: screen.frame.width)
-        return (visibleArea(for: space).insetBy(dx: spacing.padding, dy: spacing.padding), spacing)
+        let visible = visibleArea(for: space)
+        let reserved = Spaces.desktops.display(of: space).flatMap { reservedEdges(on: $0.identity).reserving(from: visible) } ?? visible
+        return (reserved.insetBy(dx: spacing.padding, dy: spacing.padding), spacing)
+    }
+
+    /// `reserve` commands' edges by display signature, over config.json's until Spacetile quits.
+    private(set) var reserveOverrides: [String: ReservedEdges] = [:]
+
+    /// The edges kept free on a display: config.json's, with any `reserve` command's over them.
+    func reservedEdges(on display: DisplayIdentity) -> ReservedEdges {
+        spacingSettings.reservedEdges(on: display).overridden(by: reserveOverrides[display.signature] ?? ReservedEdges())
+    }
+
+    /// Changes the overrides of the displays `key` names (signature or name), or the active
+    /// display's, then lays their Spaces out again.
+    private func reserve(on key: String?, _ change: (inout ReservedEdges) -> Void) {
+        let desktops = Spaces.desktops
+        let targets = key.map { key in desktops.displays.filter { $0.identity.signature == key || $0.name == key } } ?? desktops.active.map { [$0] } ?? []
+        guard !targets.isEmpty else { return log.notice("reserve: no display \(key ?? "active", privacy: .public)") }
+        for display in targets {
+            var edges = reserveOverrides[display.identity.signature] ?? ReservedEdges()
+            change(&edges)
+            reserveOverrides[display.identity.signature] = edges == ReservedEdges() ? nil : edges
+            if !isPaused { apply(display.current) }
+        }
+        publishStatus()
     }
 
     /// The visible frame of the display showing `space` (below the menu bar, beside the Dock), in AX

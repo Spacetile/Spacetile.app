@@ -47,14 +47,19 @@ enum Diagnostics {
         }
     }
 
+    /// Each connected display's name and signature: config.json's `reserve` takes either.
+    private static var displays: String {
+        Spaces.desktops.displays.map { "  \($0.name): \($0.identity.signature)" }.joined(separator: "\n")
+    }
+
     /// The text `spacetile doctor` prints and a saved report holds: the journal summary for the last
-    /// `hours`, then the live state.
+    /// `hours`, the displays, then the live state.
     static func report(hours: Double) -> String {
         let now = Date()
         let summary = Doctor.report(entries(), since: now - hours * 3600, now: now)
         let state = (try? String(contentsOf: Self.state, encoding: .utf8)) ?? "No state written yet: is Spacetile running?"
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
-        return "Spacetile \(version), macOS \(ProcessInfo.processInfo.operatingSystemVersionString)\n\n\(summary)\n\nState now:\n\(state)\n"
+        return "Spacetile \(version), macOS \(ProcessInfo.processInfo.operatingSystemVersionString)\n\n\(summary)\n\nDisplays:\n\(displays)\n\nState now:\n\(state)\n"
     }
 
     /// Asks where to save a report covering the last 24 hours, for a support email.

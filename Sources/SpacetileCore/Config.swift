@@ -72,6 +72,11 @@ public enum Command: Equatable, Sendable {
     /// app's Move Tab to New Window. A window with one tab moves whole. Focus stays on the source
     /// window unless `follow`.
     case sendTab(Int, follow: Bool)
+    /// Keeps `points` free along one side of a display, by signature or name, or the active display
+    /// when nil, until Spacetile quits. Overrides that side in config.json.
+    case reserve(display: String?, side: ReservedEdges.Side, points: Double)
+    /// Drops a display's `reserve` overrides, back to config.json.
+    case clearReserved(display: String?)
 }
 
 /// Finds an app's Move Tab to New Window menu item: by AppKit's action identifier, or by title in
@@ -206,6 +211,10 @@ extension Command {
         case .toggle(let setting): return "toggle \(setting.rawValue)"
         case .markWrong: return "wrong"
         case let .sendTab(n, follow): return "send tab \(n)" + (follow ? " follow" : "")
+        case let .reserve(display, side, points):
+            let amount = points.rounded() == points ? String(Int(points)) : String(points)
+            return (["reserve", display, side.rawValue, amount] as [String?]).compactMap { $0 }.joined(separator: " ")
+        case .clearReserved(let display): return (["reserve", display, "clear"] as [String?]).compactMap { $0 }.joined(separator: " ")
         }
     }
 
@@ -272,6 +281,16 @@ extension Command {
         case let ("stack", step?):
             guard step == "next" || step == "prev" else { return nil }
             self = .cycleStack(forward: step == "next")
+        // The display comes first and its name can have spaces: `reserve LG HDR 4K top 44`
+        case ("reserve", _?):
+            func display(dropLast count: Int) -> String? {
+                let name = words.dropFirst().dropLast(count).joined(separator: " ")
+                return name.isEmpty ? nil : name
+            }
+            if words.last == "clear" { self = .clearReserved(display: display(dropLast: 1)); break }
+            guard words.count >= 3, let side = ReservedEdges.Side(rawValue: words[words.count - 2]),
+                  let points = Double(words[words.count - 1]), points >= 0, points.isFinite else { return nil }
+            self = .reserve(display: display(dropLast: 2), side: side, points: points)
         default: return nil
         }
     }

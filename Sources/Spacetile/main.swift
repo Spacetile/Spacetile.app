@@ -46,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.status = status
             self.hotkeys?.paused = status.paused
             self.miniMap?.model.status = status
+            self.settingsWindow?.statusChanged(status)
             self.updateTitle()
         }
         if !UserDefaults.standard.bool(forKey: Welcome.seenKey) || TilingPrerequisite.missing != nil { welcome.show() }
@@ -375,17 +376,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     #endif
 
-    /// Draws the menu-bar item from the Menu Bar settings; a ⚠︎ leads when config.json has an error.
+    /// Draws the menu-bar item from the Menu Bar settings; a ⚠︎ leads when config.json has an error
+    /// or a display's reserved edges leave too little to tile.
     private func updateTitle() {
         let image = MenuBarRenderer.image(for: status, settings: config.settings.menuBarSettings,
-                                          warning: config.error != nil || accessibilityLost || licence.licenceNeeded)
+                                          warning: config.error != nil || accessibilityLost || licence.licenceNeeded || !status.crampedDisplays.isEmpty)
         statusItem.button?.image = image
         statusItem.button?.title = image == nil ? (status.space.map(String.init) ?? "·") : ""
         // The image says nothing to VoiceOver, so name what it shows
         let parts = ["Spacetile", accessibilityLost ? "needs Accessibility permission" : nil,
                      licence.whyStopped.map { "\($0), tiling stopped" } ?? (status.paused ? "paused" : nil),
                      status.space.map { "Space \($0)" }, status.label, status.profile.map { "profile \($0)" },
-                     config.error.map { _ in "config.json has an error" }]
+                     config.error.map { _ in "config.json has an error" },
+                     status.crampedDisplays.isEmpty ? nil : "reserved edges ignored on \(status.crampedDisplays.joined(separator: ", "))"]
         statusItem.button?.setAccessibilityLabel(parts.compactMap { $0 }.joined(separator: ", "))
     }
 

@@ -34,6 +34,8 @@ public struct Settings: Codable, Equatable, Sendable {
     /// Padding round each display's edge and gaps between tiles. Off tiles edge to edge and keeps
     /// `padding` and `gap` for turning it back on. Default on.
     public var spacing: Bool?
+    /// Display signature or name → room kept free along its edges for a bar or sidebar.
+    public var reserve: [String: ReservedEdges]?
     /// Outline the focused window in the accent colour. Default off.
     public var activeBorder: Bool?
     /// The outline's colour as `"#RRGGBB"`; nil means the accent colour.
