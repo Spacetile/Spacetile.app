@@ -175,16 +175,25 @@ let sameTiles = restored.count == 3 && restored.allSatisfy { id, frame in tiles[
 check("restore", sameTiles, "back in the same tiles: \(sameTiles)")
 
 // 3. Send the focused window to Desktop 2 and back
-let focused = ids.last!
 spacetile("send 2")
+wait(2) // A move that shows, on macOS 27.3, reaches the saved state later
 current = state()
-check("send", desktop(of: focused, in: current) == 2, "on desktop \(desktop(of: focused, in: current).map(String.init) ?? "none")")
+// Restoring from the Dock may focus any of the three, so see which one went
+let sent = ids.filter { desktop(of: $0, in: current) == 2 }
+check("send", sent.count == 1, "\(sent.count) of the windows on desktop 2")
 spacetile("send 1")
+wait(2)
 current = state()
-check("send back", desktop(of: focused, in: current) == 1, "on desktop \(desktop(of: focused, in: current).map(String.init) ?? "none")")
+check("send back", sent.count == 1 && desktop(of: sent[0], in: current) == 1,
+      "on desktop \(sent.first.flatMap { desktop(of: $0, in: current) }.map(String.init) ?? "none")")
 
 // 4. A new native tab keeps its group's tile instead of splitting it
 let finderBefore = Set(windows(of: "Finder").keys)
+/// Finder's own IDs for its windows, which stop matching the window server's once tabs come and go.
+func finderIDs() -> Set<Int> {
+    Set(osascript("tell application \"Finder\" to get id of every Finder window").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+}
+let finderIDsBefore = finderIDs()
 _ = osascript("tell application \"Finder\" to make new Finder window")
 wait(1.5)
 let finderWindow = windows(of: "Finder").keys.first { !finderBefore.contains($0) }
@@ -218,8 +227,8 @@ try doctor.write(to: out.appending(path: "doctor.txt"), atomically: true, encodi
 // MARK: - Clean up
 
 _ = osascript("tell application \"TextEdit\" to close (every document whose path is missing value) saving no")
-if let finderWindow {
-    _ = osascript("tell application \"Finder\" to close (every Finder window whose id is \(finderWindow))")
+for id in finderIDs().subtracting(finderIDsBefore) {
+    _ = osascript("tell application \"Finder\" to close Finder window id \(id)")
 }
 launched.terminate()
 launched.waitUntilExit()

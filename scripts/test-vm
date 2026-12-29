@@ -1,0 +1,113 @@
+#!/bin/zsh
+# A macOS VM for testing Spacetile on a version this Mac doesn't run, driven from here.
+# See docs/agents/test-vm.md. Everything lives in ~/Library/Caches/spacetile-vm.
+#
+#   test-vm up                 download (first time), start, and install the guest tools
+#   test-vm install            build Spacetile Dev and open it in the VM
+#   test-vm live-run           run scripts/live-run there against Spacetile Dev
+#   test-vm shot FILE [VNC…]   send clicks and keys (vncdo commands), then save the screen
+#   test-vm allow              click through macOS 27.3's five warnings and allow
+#   test-vm ssh [COMMAND]      run a command in the VM
+#   test-vm term < SCRIPT      run a script from the VM's Terminal, with Terminal's permissions
+#   test-vm displays N         have N virtual displays beside the VM's own (0 removes them)
+#   test-vm log [PERIOD]       Spacetile's log, for the last 1m by default
+#   test-vm down | delete      shut the VM down; delete it and everything downloaded
+#
+# VM_VERSION picks another macOS version, and VM_IMAGE the image it comes from.
+set -euo pipefail
+
+app=${0:A:h:h}
+root=~/Library/Caches/spacetile-vm
+version=${VM_VERSION:-27.3}
+image=${VM_IMAGE:-ghcr.io/cirruslabs/macos-golden-gate-vanilla:$version}
+vm=st${version//./}
+tart_version=2.43.0
+export TART_HOME=$root/vms
+ssh_options=(-i $root/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5)
+
+tart() { $root/tart/tart.app/Contents/MacOS/tart "$@" }
+address() { tart ip --wait ${1:-5} $vm }
+guest() { ssh $ssh_options admin@$(address) "$@" }
+put() { scp -q $ssh_options $1 admin@$(address):$2 }
+running() { tart list | grep -q "^local  *$vm .*running" }
+
+vnc() {
+    local url=$(grep -o 'vnc://[^ ]*' $root/$vm.log | head -1)
+    url=${${url#vnc://:}%...}
+    local host=${url##*@}
+    uvx --from vncdotool vncdo -t 60 -s ${host%%:*}::${host##*:} -p ${url%@*} "$@"
+}
+
+up() {
+    mkdir -p $root/tart
+    if [[ ! -d $root/tart/tart.app ]]; then
+        curl -fL https://github.com/cirruslabs/tart/releases/download/$tart_version/tart.tar.gz | tar xz -C $root/tart
+    fi
+    tart list | grep -q "^local  *$vm " || {
+        tart clone $image $vm
+        tart set $vm --cpu 6 --memory 12288 --display 1600x1000
+    }
+    running || nohup $root/tart/tart.app/Contents/MacOS/tart run --no-graphics --no-audio --vnc-experimental $vm > $root/$vm.log 2>&1 &!
+    local ip=$(address 120)
+    [[ -f $root/key ]] || ssh-keygen -q -t ed25519 -N '' -f $root/key
+    until nc -z -G 2 $ip 22 2>/dev/null; do sleep 1; done
+    if ! guest true 2>/dev/null; then
+        # The image's published login
+        print -l '#!/bin/sh' 'echo admin' > $root/askpass
+        chmod +x $root/askpass
+        SSH_ASKPASS=$root/askpass SSH_ASKPASS_REQUIRE=force ssh -o PubkeyAuthentication=no ${ssh_options:2} admin@$ip \
+            "mkdir -p -m 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys" < $root/key.pub
+    fi
+    clang -fobjc-arc -framework Cocoa -F/System/Library/PrivateFrameworks -framework SkyLight -Wl,-undefined,dynamic_lookup \
+        -target arm64-apple-macos15 -o $root/vm-guest $app/scripts/test-vm-guest.m
+    put $root/vm-guest vm-guest
+    guest 'sw_vers; csrutil status; defaults write com.apple.dock mru-spaces -bool false; ./vm-guest list'
+}
+
+install() {
+    $app/scripts/bundle.sh --dev
+    tar -C $app/build -czf $root/app.tgz "Spacetile Dev.app"
+    put $root/app.tgz app.tgz
+    guest 'pkill -x Spacetile; sleep 1; rm -rf "/Applications/Spacetile Dev.app"; tar xzf app.tgz -C /Applications && open "/Applications/Spacetile Dev.app"'
+}
+
+live_run() {
+    # Compiled here, since the VM has no Swift
+    cp $app/scripts/live-run $root/live-run.swift
+    swiftc -target arm64-apple-macos15 -o $root/live-run $root/live-run.swift
+    put $root/live-run live-run
+    guest 'pkill -x Spacetile; rm -rf live' || true
+    term <<< './live-run --test-mac --app "/Applications/Spacetile Dev.app" --out ~/live'
+}
+
+shot() {
+    local file=$1; shift
+    vnc "$@" pause 0.5 capture $file
+    sips -Z 1600 $file > /dev/null
+}
+
+# One Terminal window in the VM waits for scripts, so they run with the permissions Terminal has
+term() {
+    guest 'cat > job.tmp; rm -f job.out
+        pgrep -f vm-jobs.command > /dev/null || {
+            printf "%s\n" "#!/bin/bash" "cd ~; while true; do if [ -f job ]; then mv job job.run; bash job.run > job.part 2>&1; mv job.part job.out; fi; sleep 0.2; done" > vm-jobs.command
+            chmod +x vm-jobs.command; open -a Terminal vm-jobs.command; sleep 2; }
+        mv job.tmp job; for i in $(seq 900); do [ -f job.out ] && break; sleep 0.2; done; cat job.out'
+}
+
+case ${1:-} in
+    up|install|term) $1 ;;
+    live-run) live_run ;;
+    shot) shift; shot "$@" ;;
+    # Screen positions for the sheet as it opens at 1600 × 1000, in pixels
+    allow) vnc move 1992 820 click 1 pause 0.6 move 1992 1230 click 1 pause 0.6 move 1992 1396 click 1 pause 0.6 move 1992 1556 click 1 pause 0.6 \
+               move 2122 1100 mousedown 1 pause 0.3 drag 2122 1400 pause 0.3 mouseup 1 pause 1 move 1992 1580 click 1 pause 1 \
+               move 1368 1748 click 1 pause 3 type admin pause 0.5 key enter pause 3 ;;
+    ssh) shift; guest "$@" ;;
+    displays) guest "pkill -f 'vm-guest displays'; sleep 2; [ $2 = 0 ] || (nohup ./vm-guest displays $2 > /dev/null 2>&1 &); sleep 4; ./vm-guest list" ;;
+    log) guest "/usr/bin/log show --last ${2:-1m} --predicate 'subsystem BEGINSWITH \"com.kodehort\"' --style compact" ;;
+    down) guest 'sudo shutdown -h now' || true ;;
+    delete) running && { print "Run test-vm down first"; exit 1 }
+            du -sh $root; read -q "?Delete $root? [y/N] " && /bin/rm -rf $root ;;
+    *) sed -n '2,/^set /p' $0 | sed '$d;s/^# \{0,1\}//'; exit 2 ;;
+esac
