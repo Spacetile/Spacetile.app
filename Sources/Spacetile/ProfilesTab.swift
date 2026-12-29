@@ -837,7 +837,6 @@ private struct LayoutCanvas: View {
                 ForEach(shown.tiles(in: bounds, gap: gap), id: \.path) { tile in
                     TileView(model: model, refs: tile.refs, editing: editing == tile.path)
                         .frame(width: tile.rect.width, height: tile.rect.height)
-                        .offset(x: tile.rect.minX, y: tile.rect.minY)
                         .onTapGesture { editing = tile.path }
                         .draggable(TileDrag(space: space, path: tile.path).text) {
                             HStack(spacing: -6) {
@@ -852,6 +851,9 @@ private struct LayoutCanvas: View {
                                 change(tree)
                             }
                         }
+                        // Last, so the pop-up points at the tile: an offset moves what's drawn, not the frame
+                        // that modifiers after it use
+                        .offset(x: tile.rect.minX, y: tile.rect.minY)
                 }
                 ForEach(shown.dividers(in: bounds, gap: gap), id: \.path) { divider in
                     DividerHandle(axis: divider.axis)

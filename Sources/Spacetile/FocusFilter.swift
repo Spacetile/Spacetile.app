@@ -42,9 +42,14 @@ struct ProfileOptions: DynamicOptionsProvider {
 /// Connects the intent, which macOS runs inside the app, to the running window manager.
 enum FocusFilterRouter {
     static var handler: (String) -> Void = { _ in }
+    private static var loadedAt: Date?
+
+    /// Whether a Focus loaded a profile in the last 3 seconds.
+    static var justLoaded: Bool { loadedAt.map { Date().timeIntervalSince($0) < 3 } ?? false }
 
     static func load(_ profile: String) {
         log.notice("focus filter loading \(profile, privacy: .public)")
         handler(profile)
+        loadedAt = Date()
     }
 }

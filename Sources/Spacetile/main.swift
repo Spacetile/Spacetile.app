@@ -85,9 +85,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Opening Spacetile again from Finder, Spotlight or Raycast shows Settings, so the app stays
-    /// reachable when macOS hides its menu-bar item.
+    /// reachable when macOS hides its menu-bar item. Not just after a Focus loaded a profile: macOS
+    /// 27.3 has been seen reopening the app then, with nobody asking for it.
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
-        openSettings()
+        let sender = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr))?.int32Value
+        let name = sender.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier } ?? "unknown"
+        let ignored = FocusFilterRouter.justLoaded
+        log.notice("reopened by pid \(sender ?? 0) \(name, privacy: .public)\(ignored ? ", ignored: a Focus just loaded a profile" : "", privacy: .public)")
+        if !ignored { openSettings() }
         return false
     }
 
