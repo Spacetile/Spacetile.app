@@ -745,7 +745,7 @@ struct SetupCheck: Identifiable {
                           detail: "Settings show Spaces 1–\(count). Add or remove Spaces in Mission Control whenever you like.", pane: pane)
     }
 
-    static let accessibilityID = "Accessibility permission"
+    static let accessibilityID = "\(AppControl.name) permission"
     static let accessibilityPane = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
 
     static func all(spaceCount: Int) -> [SetupCheck] {
@@ -756,8 +756,11 @@ struct SetupCheck: Identifiable {
         let swipe = [value("TrackpadThreeFingerHorizSwipeGesture", "com.apple.AppleMultitouchTrackpad"),
                      value("TrackpadFourFingerHorizSwipeGesture", "com.apple.AppleMultitouchTrackpad")].contains(2)
         return [
-            SetupCheck(id: accessibilityID, ok: AXIsProcessTrusted(),
-                       detail: "Needed to see, move and resize other apps' windows.", pane: accessibilityPane),
+            SetupCheck(id: accessibilityID, ok: AXIsProcessTrusted() && !AppControl.isLimited,
+                       detail: AppControl.isLimited
+                           ? "Limited to the apps you chose, so other windows don't tile and mouse gestures don't work. Remove Spacetile from the list, add it again and choose Override System Protections."
+                           : "Needed to see, move and resize other apps' windows.",
+                       pane: accessibilityPane),
             SetupCheck(id: "Automatically rearrange Spaces: off", ok: value("mru-spaces", "com.apple.dock") == 0,
                        detail: "Otherwise Space numbers shuffle and switching by number lands on the wrong Space.", pane: missionControl),
             spacesCheck(count: spaceCount),

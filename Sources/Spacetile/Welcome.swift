@@ -38,7 +38,7 @@ final class Welcome {
 
     func show(page: WelcomeModel.Page? = nil) {
         model.refresh()
-        model.page = page ?? (TilingPrerequisite.missing == nil ? .macOS : .permission)
+        model.page = page ?? (TilingPrerequisite.missing == nil && !model.limited ? .macOS : .permission)
         DockPresence.show(window)
         refresh?.invalidate()
         refresh = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [model] _ in
@@ -86,6 +86,7 @@ final class Welcome {
 
     var page = Page.permission
     var trusted = AXIsProcessTrusted()
+    var limited = AppControl.isLimited
     var eulaAccepted = EULA.isAccepted()
     var checks: [SetupCheck] = []
     let settings: () -> SpacetileCore.Settings
@@ -112,6 +113,7 @@ final class Welcome {
 
     func refresh() {
         trusted = AXIsProcessTrusted()
+        limited = AppControl.isLimited
         eulaAccepted = EULA.isAccepted()
         checks = SetupCheck.all(spaceCount: Spaces.mostDesktops).filter { $0.id != SetupCheck.accessibilityID }
     }
@@ -122,10 +124,25 @@ final class Welcome {
         eulaAccepted = true
     }
 
-    /// Adds Spacetile to the Accessibility list with the system prompt, and opens the pane where the switch is.
+    /// Adds Spacetile to the permission's list with the system prompt, and opens that list.
     func requestAccess() {
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        openPermissionSettings()
+    }
+
+    func openPermissionSettings() {
         if let pane = URL(string: SetupCheck.accessibilityPane) { NSWorkspace.shared.open(pane) }
+    }
+
+    /// What to do in System Settings, or nil once Spacetile can control every app.
+    var permissionSteps: LocalizedStringKey? {
+        if limited {
+            return "Shortcuts still work for those apps, but mouse gestures don't, and other apps' windows stay where they are. To tile every app, select Spacetile in the list, click **−**, then add it again with **+** and choose **Override System Protections**."
+        }
+        guard !trusted else { return nil }
+        return AppControl.isAddedToList
+            ? "Click the button, then click **+** under the list that opens and choose Spacetile. Choose **Override System Protections**, click **OK** beside each warning, then **Allow**. The warnings list everything the permission allows any app to do, not what Spacetile does with it. **Choose Apps** would tile only the apps you pick."
+            : "Click the button, then turn on Spacetile in the list that opens. This window notices when you do."
     }
 
     func keys(for commands: [String]) -> String? { settings().shortcutText(commands) }
@@ -189,19 +206,26 @@ struct WelcomeView: View {
                 Text("Welcome to Spacetile").font(.title2.weight(.semibold))
             }
             Text("Spacetile tiles your windows on macOS's own Spaces, and moves them between Spaces with the keyboard and mouse.")
-            Text("To move and resize other apps' windows it needs Accessibility permission. It reads each window's title, position and size, never what's in it unless you turn on window previews in Settings.")
+            Text("To move and resize other apps' windows it needs the \(AppControl.name) permission. It reads each window's title, position and size, never what's in it unless you turn on window previews in Settings.")
                 .foregroundStyle(.secondary)
-            Label(model.trusted ? "Accessibility is on" : "Waiting for Accessibility permission…",
-                  systemImage: model.trusted ? "checkmark.circle.fill" : "hourglass")
-                .foregroundStyle(model.trusted ? .green : .secondary)
-            if !model.trusted {
-                Text("Click the button, then turn on Spacetile in the list that opens. This window notices when you do.")
-                    .font(.callout).foregroundStyle(.secondary)
+            if model.limited {
+                Label("Spacetile can only tile the apps you chose", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+            } else {
+                Label(model.trusted ? "\(AppControl.name) is on" : "Waiting for permission…",
+                      systemImage: model.trusted ? "checkmark.circle.fill" : "hourglass")
+                    .foregroundStyle(model.trusted ? .green : .secondary)
+            }
+            if let steps = model.permissionSteps {
+                Text(steps).font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
             Text(LocalizedStringKey("By continuing you agree to the [End User Licence Agreement](\(EULA.url.absoluteString))."))
                 .font(.callout)
             footer {
+                if model.limited {
+                    Button("Open System Settings…") { model.openPermissionSettings() }
+                }
                 if model.trusted {
                     Button("Continue") {
                         model.acceptEULA()
@@ -209,7 +233,7 @@ struct WelcomeView: View {
                     }
                     .keyboardShortcut(.defaultAction)
                 } else {
-                    Button("Open Accessibility Settings…") {
+                    Button("Open System Settings…") {
                         model.acceptEULA()
                         model.requestAccess()
                     }

@@ -103,12 +103,14 @@ enum Spaces {
     }
 
     /// Moves a window to another Space with the bridged SkyLight operation (works with SIP on; Phase 0).
-    /// Asynchronous: the window server applies it within ~15ms.
+    /// Asynchronous: the window server applies it within ~15ms. macOS 27.3 rejects it, so there
+    /// `WindowMover` does it another way, which can take a visible Space switch.
     static func move(_ window: WindowID, to space: ID) {
         // Between displays within one shared Space there's nothing for the window server to do: the
         // layout pass puts the window on its new display
         let target = latest?.real(space) ?? space
         if target != space, realSpace(of: window) == target { return }
+        guard !WindowMover.isNeeded else { return WindowMover.move(window, to: target) }
         guard WSMoveBridged(window, UInt64(target)) else { return log.error("bridged move unavailable") }
     }
 
@@ -127,7 +129,7 @@ enum Spaces {
     }
 
     /// The Space the window server has the window on, or nil for windows on every Space or none.
-    private static func realSpace(of window: WindowID) -> ID? {
+    static func realSpace(of window: WindowID) -> ID? {
         let spaces = SLSCopySpacesForWindows(connection, 0x7, [window] as CFArray)?.takeRetainedValue() as? [ID] ?? []
         return spaces.count == 1 ? spaces[0] : nil
     }
@@ -175,7 +177,7 @@ extension Spaces {
     static func switchTo(_ target: ID, then done: @escaping @MainActor () -> Void = {}) {
         let guarded = !undoingBounce
         undoingBounce = false
-        guard !switching else {
+        guard !switching, !moving else {
             // Only the latest waits; the one it replaces still calls `done`, as an overtaken switch always has
             let replaced = waiting?.done
             waiting = (target, guarded, done)
@@ -193,24 +195,29 @@ extension Spaces {
     /// Whether a switch is still landing. On macOS 27 a swipe posted while the Dock is still taking
     /// the last one can leave the screen black and the menu bar hidden for seconds, so a switch
     /// asked for meanwhile waits for it to land, and counts its steps from where it landed.
-    private static var switching = false
+    private(set) static var switching = false
 
-    /// The switch asked for while one was landing.
+    /// Whether `WindowMover` is moving windows, which switches wait for.
+    static var moving = false
+
+    /// The switch asked for while one was landing, or windows were moving.
     private static var waiting: (target: ID, guarded: Bool, done: @MainActor () -> Void)?
 
-    /// How long the Dock gets to finish a gesture after its Space shows, before the next swipe.
-    private static let settle: TimeInterval = 0.25
+    static var isSwitchWaiting: Bool { waiting != nil }
 
-    private static func switchWaiting() {
+    /// How long the Dock gets to finish a gesture after its Space shows, before the next swipe.
+    static let settle: TimeInterval = 0.25
+
+    static func switchWaiting() {
         switching = false
-        guard let next = waiting else { return }
+        guard !moving, let next = waiting else { return }
         waiting = nil
         undoingBounce = !next.guarded
         switchTo(next.target, then: next.done)
     }
 
     /// Swipes to `target`, then calls `done`, unless `target` is gone, which returns false.
-    private static func swipe(to target: ID, guarded: Bool, then done: @escaping @MainActor () -> Void) -> Bool {
+    static func swipe(to target: ID, guarded: Bool, then done: @escaping @MainActor () -> Void) -> Bool {
         switchGeneration += 1
         let generation = switchGeneration
         let desktops = desktops
@@ -220,7 +227,7 @@ extension Spaces {
         let pointer = CGEvent(source: nil)?.location ?? .zero
         let otherDisplay = !desktops.spansDisplays && desktops.display(containing: pointer)?.id != display.id
         log.notice("switch \(display.name, privacy: .public) \(describe(display.current, on: display), privacy: .public) → \(describe(target, on: display), privacy: .public): \(steps) step(s) \(right ? "right" : "left", privacy: .public)\(otherDisplay ? ", moving the pointer there first" : "", privacy: .public)")
-        if otherDisplay { CGWarpMouseCursorPosition(CGPoint(x: display.frame.midX, y: display.frame.midY)) }
+        if otherDisplay { movePointer(onto: display) }
         guard steps > 0 else {
             done()
             return true
@@ -243,6 +250,12 @@ extension Spaces {
             waitFor(target, timeout: 1) { _ in done() }
         }
         return true
+    }
+
+    /// Puts the pointer on `display`, the one swipes and ⌃-arrows then act on, unless it's there already.
+    static func movePointer(onto display: DisplaySpaces) {
+        guard !display.frame.contains(CGEvent(source: nil)?.location ?? .zero) else { return }
+        CGWarpMouseCursorPosition(CGPoint(x: display.frame.midX, y: display.frame.midY))
     }
 
     /// "desktop 2" or "full screen", for the log.
@@ -290,8 +303,8 @@ extension Spaces {
         }
     }
 
-    /// Posts the key combo bound to a symbolic hotkey (79/81: move left/right a Space).
-    private static func postSymbolicHotKey(_ hotKey: CGSSymbolicHotKey) {
+    /// Posts the key combo bound to a symbolic hotkey (79/81: move left/right a Space, 118 on: Switch to Desktop 1 on).
+    static func postSymbolicHotKey(_ hotKey: CGSSymbolicHotKey) {
         var key: CGKeyCode = 0, modifiers: UInt32 = 0
         guard CGSGetSymbolicHotKeyValue(hotKey, nil, &key, &modifiers) == .success,
               let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),

@@ -13,7 +13,7 @@ enum TilingPrerequisite {
 
     var waiting: String {
         switch self {
-        case .accessibility: "Spacetile needs Accessibility permission"
+        case .accessibility: "Spacetile needs the \(AppControl.name) permission"
         case .eula: "Spacetile needs you to agree to its EULA"
         }
     }
@@ -21,7 +21,7 @@ enum TilingPrerequisite {
     /// The menu item that opens the Welcome guide to see to it.
     var setUp: String {
         switch self {
-        case .accessibility: "Set Up Accessibility…"
+        case .accessibility: "Set Up Permission…"
         case .eula: "Show Welcome Guide…"
         }
     }

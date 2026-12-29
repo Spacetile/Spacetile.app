@@ -16,6 +16,10 @@ extern CFStringRef SLSCopyActiveMenuBarDisplayIdentifier(CGSConnectionID cid);
 extern CFArrayRef SLSCopySpacesForWindows(CGSConnectionID cid, int selector, CFArrayRef windowIDs);
 extern CGError CGSGetSymbolicHotKeyValue(CGSSymbolicHotKey hotKey, uint16_t *outKeyEquivalent, CGKeyCode *outVirtualKeyCode, uint32_t *outModifiers);
 extern bool CGSIsSymbolicHotKeyEnabled(CGSSymbolicHotKey hotKey);
+extern CGError CGSSetSymbolicHotKeyEnabled(CGSSymbolicHotKey hotKey, bool enabled);
+// Binds every window of a process to a Space and moves them there; Space 0 drops the binding and
+// leaves the windows where they are. Verified on macOS 27.3.
+extern CGError SLSProcessAssignToSpace(CGSConnectionID cid, pid_t pid, uint64_t spaceID);
 extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *outWindowID);
 
 // Focus a specific window of another process (the path yabai uses without SIP).

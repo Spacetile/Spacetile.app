@@ -215,6 +215,9 @@ public struct Desktops: Equatable, Sendable {
     /// spanning display's ID.
     public func real(_ space: Int) -> Int { SpanningSpace.decode(space)?.space ?? space }
 
+    /// The Desktop the window server knows as `real`: when Spaces span displays, the first display's part of it.
+    public func id(real: Int) -> Int? { allSpaces.first { self.real($0) == real } }
+
     /// The Space showing on the active display.
     public var activeSpace: Int? { active?.current }
 

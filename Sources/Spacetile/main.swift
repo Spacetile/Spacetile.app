@@ -302,7 +302,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// hold up input.
     private func watchAccessibility() {
         guard checkAccessibility() else { return }
+        checkLimits()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.watchAccessibility() }
+    }
+
+    /// Says when macOS lets Spacetile control only chosen apps, and relaunches once it's every app,
+    /// since the mouse tap and the apps' observers made before then stay deaf.
+    private func checkLimits() {
+        guard let model = miniMap?.model, model.accessLimited != AppControl.isLimited else { return }
+        guard !model.accessLimited else { return relaunch() }
+        log.notice("access is limited to chosen apps")
+        model.accessLimited = true
+        updateTitle()
+        welcome.show()
     }
 
     private func relaunchWhenTrusted() {
@@ -310,7 +322,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.relaunchWhenTrusted() }
             return
         }
-        log.notice("accessibility back on; relaunching")
+        relaunch()
+    }
+
+    private func relaunch() {
+        log.notice("accessibility changed; relaunching")
         // The new copy waits for this one to quit, or the single-instance check would stop it
         let relaunch = Process()
         relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -380,11 +396,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// or a display's reserved edges leave too little to tile.
     private func updateTitle() {
         let image = MenuBarRenderer.image(for: status, settings: config.settings.menuBarSettings,
-                                          warning: config.error != nil || accessibilityLost || licence.licenceNeeded || !status.crampedDisplays.isEmpty)
+                                          warning: config.error != nil || accessibilityLost || miniMap?.model.accessLimited == true || licence.licenceNeeded || !status.crampedDisplays.isEmpty)
         statusItem.button?.image = image
         statusItem.button?.title = image == nil ? (status.space.map(String.init) ?? "·") : ""
         // The image says nothing to VoiceOver, so name what it shows
-        let parts = ["Spacetile", accessibilityLost ? "needs Accessibility permission" : nil,
+        let parts = ["Spacetile", accessibilityLost ? "needs the \(AppControl.name) permission" : nil,
                      licence.whyStopped.map { "\($0), tiling stopped" } ?? (status.paused ? "paused" : nil),
                      status.space.map { "Space \($0)" }, status.label, status.profile.map { "profile \($0)" },
                      config.error.map { _ in "config.json has an error" },

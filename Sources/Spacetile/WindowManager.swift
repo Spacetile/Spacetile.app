@@ -67,6 +67,8 @@ final class WindowManager {
     private var sessionSave: DispatchWorkItem?
     /// The tiled window new windows split beside. Only windows already in a tree are recorded, so a
     /// new window that grabs focus before its creation event arrives can't become its own anchor.
+    /// Windows first seen while `WindowMover` was passing them through a Space, laid out once they arrive.
+    private var foundMoving: Set<WindowID> = []
     private var lastFocusedTiled: [Spaces.ID: WindowID] {
         get { desk.lastFocusedTiled }
         set { desk.lastFocusedTiled = newValue }
@@ -203,6 +205,7 @@ final class WindowManager {
             SpaceLayout(mode: spaceRules.layout(forSpace: Spaces.number(of: space)), tiling: tiling, stacking: stacking)
         }
         highlight.isSuspended = isPaused
+        connectWindowMover()
         // A hung app must not freeze tiling for everyone else
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
         // Forgets a last profile deleted or renamed while Spacetile wasn't running
@@ -599,6 +602,37 @@ final class WindowManager {
         if followsSends { Spaces.switchTo(target) { self.focus(window.id) } }
     }
 
+    /// Lets `WindowMover` read the windows, and keep focus and layouts right after it moves them.
+    private func connectWindowMover() {
+        WindowMover.releaseHeldWindow()
+        WindowMover.windows = { [unowned self] in
+            let desktops = Spaces.desktops
+            return allWindowsWithBounds().map { .init(id: $0.id, app: $0.pid, space: desktops.real($0.space)) }
+        }
+        WindowMover.place = { [unowned self] id, frame in windows[id]?.setFrame(frame) }
+        WindowMover.layOut = { [unowned self] space in apply(space) }
+        WindowMover.finished = { [unowned self] in
+            let found = foundMoving
+            foundMoving = []
+            for id in found { windows[id].map { layoutIfTileable($0) } }
+        }
+        WindowMover.returning = { [unowned self] space in
+            // Arriving on an empty Desktop, macOS would follow the app of the window just moved back to it
+            guard (layouts[space]?.tree.windows ?? []).allSatisfy(BSPTree.isHole), layouts[space]?.floating.isEmpty ?? true else { return }
+            NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.activate()
+        }
+        WindowMover.returned = { [unowned self] space in
+            // The last one focused there may be what just moved away, and focusing it would follow it
+            let here = (layouts[space]?.tree.windows ?? []).filter { !BSPTree.isHole($0) }
+            (here.first { $0 == lastFocusedTiled[space] } ?? here.first).map(focus)
+        }
+        WindowMover.stranded = { [unowned self] ids in
+            log.error("macOS didn't move windows \(ids.map(String.init).joined(separator: ", "), privacy: .public)")
+            reconcileSpaceMembership()
+            refuse("macOS didn't let \(ids.first.flatMap { windows[$0]?.appName } ?? "the window") move to that Space")
+        }
+    }
+
     // MARK: - Sending tabs
 
     /// Starts the next queued `send tab`: presses the focused app's Move Tab to New Window and waits
@@ -959,6 +993,10 @@ final class WindowManager {
         }
         if created, takeSentTab(window) { return }
         guard register(window) else { return }
+        if WindowMover.isMoving(window.id) {
+            foundMoving.insert(window.id)
+            return
+        }
         if created, window.isLaidOut {
             let tiles = laidOutWindows(of: window.pid)
             return perform(tabs.opened(tabWindow(window, frame: window.frame), tiles: tiles, now: Date()))
@@ -1727,7 +1765,7 @@ final class WindowManager {
         let desktops = Spaces.desktops
         let bounds = desktops.spansDisplays ? Self.windowBounds() : [:]
         for (space, layout) in layouts {
-            for id in layout.tree.windows + layout.floating where !kept.contains(id) {
+            for id in layout.tree.windows + layout.floating where !kept.contains(id) && !WindowMover.isMoving(id) {
                 guard let actual = Spaces.space(of: id, bounds: bounds[id]), actual != space else { continue }
                 // Onto another display in the same shared Space: only once it's at least half there,
                 // so a stale position just after Spacetile moved it can't pull it back
@@ -2171,7 +2209,7 @@ final class WindowManager {
         movedByOthers = []
         guard !isPaused, NSEvent.pressedMouseButtons == 0 else { return }
         var bySpace: [Spaces.ID: [WindowID]] = [:]
-        for id in moved { layoutSpace(of: id).map { bySpace[$0, default: []].append(id) } }
+        for id in moved where !WindowMover.isMoving(id) { layoutSpace(of: id).map { bySpace[$0, default: []].append(id) } }
         for (space, ids) in bySpace { readNativeTiling(ids.sorted(), on: space) }
     }
 

@@ -97,6 +97,8 @@ final class MiniMap {
     var configError: String?
     /// Accessibility was turned off while running: tiling is paused until it's back.
     var accessibilityLost = false
+    /// macOS lets Spacetile control only the apps the user chose.
+    var accessLimited = false
     /// The app holding Secure Input, which holds up ⌥ shortcuts, while one is.
     var secureInput: SecureInputWatch.Hold?
     var profiles: [Profile] = []
@@ -451,8 +453,13 @@ private struct MiniMapHeader: View {
                           + (model.shortcut(for: "pause").map { " (\($0))" } ?? ""))
             }
             if model.accessibilityLost {
-                MenuRow(title: "Grant Accessibility…", symbol: "exclamationmark.triangle.fill", tint: .orange) { run(model.showWelcome, close) }
-                    .help("Accessibility was turned off, so tiling is paused. Spacetile restarts once it's back on.")
+                MenuRow(title: "Grant Permission…", symbol: "exclamationmark.triangle.fill", tint: .orange) { run(model.showWelcome, close) }
+                    .help("\(AppControl.name) was turned off, so tiling is paused. Spacetile restarts once it's back on.")
+                    .padding(.horizontal, -8)
+            }
+            if model.accessLimited {
+                MenuRow(title: "Allow All Apps…", symbol: "exclamationmark.triangle.fill", tint: .orange) { run(model.showWelcome, close) }
+                    .help("macOS lets Spacetile control only the apps you chose, so other windows don't tile and mouse gestures don't work.")
                     .padding(.horizontal, -8)
             }
             if model.licence.licenceNeeded {
@@ -502,7 +509,7 @@ private struct MiniMapHeader: View {
     }
 
     private var status: String {
-        if model.accessibilityLost { return "Needs Accessibility permission" }
+        if model.accessibilityLost { return "Needs the \(AppControl.name) permission" }
         if model.licence.licenceNeeded {
             switch model.licence.state {
             case .updateWindowEnded: return "Update window ended before this version: renew to use it"
@@ -511,7 +518,9 @@ private struct MiniMapHeader: View {
             case .trialOver, .trial, .licensed: return "Trial over: windows stay put until a Licence key is entered"
             }
         }
-        guard model.status.paused else { return "Tiling windows as they open" }
+        guard model.status.paused else {
+            return model.accessLimited ? "Tiling only the apps you allowed" : "Tiling windows as they open"
+        }
         return "Paused: windows stay put; only " + (model.shortcut(for: "pause").map { "Pause (\($0))" } ?? "Pause") + " works"
     }
 }
