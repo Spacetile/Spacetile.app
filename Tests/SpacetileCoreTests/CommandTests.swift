@@ -63,6 +63,7 @@ import Testing
 @Suite struct MoveTabMenuItems {
     @Test func matchesTheActionOrAKnownTitle() {
         #expect(MoveTabMenuItem.matches(identifier: "moveTabToNewWindow:", title: "Anything"))
+        #expect(MoveTabMenuItem.matches(identifier: "MoveTabToNewWindow", title: "Anything"))
         #expect(MoveTabMenuItem.matches(identifier: nil, title: "Move Tab to New Window"))
         #expect(!MoveTabMenuItem.matches(identifier: "mergeAllWindows:", title: "Merge All Windows"))
         #expect(!MoveTabMenuItem.matches(identifier: nil, title: nil))

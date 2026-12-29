@@ -54,6 +54,22 @@ struct AXWindow {
         return children.contains { $0.value(of: kAXRoleAttribute) == kAXTabGroupRole as String }
     }
 
+    /// The window shows more than one tab, native or the app's own. Safari draws its own, as tab
+    /// buttons somewhere in its toolbar, so this looks further than `hasTabs` and costs more.
+    var showsSeveralTabs: Bool {
+        func search(_ element: AXUIElement, depth: Int) -> Bool {
+            let children: [AXUIElement] = element.value(of: kAXChildrenAttribute) ?? []
+            if children.count(where: { $0.value(of: kAXSubroleAttribute) == "AXTabButton" }) > 1 { return true }
+            guard depth > 0 else { return false }
+            return children.contains { child in
+                let role: String? = child.value(of: kAXRoleAttribute)
+                // A web page can have tab buttons of its own
+                return role != "AXWebArea" && role != kAXScrollAreaRole && search(child, depth: depth - 1)
+            }
+        }
+        return hasTabs || search(element, depth: 4)
+    }
+
     /// The document the window shows, as a path, where the app reports one.
     var document: String? {
         guard let url: String = element.value(of: kAXDocumentAttribute) else { return nil }

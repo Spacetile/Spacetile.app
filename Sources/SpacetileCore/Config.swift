@@ -82,7 +82,8 @@ public enum Command: Equatable, Sendable {
 /// Finds an app's Move Tab to New Window menu item: by AppKit's action identifier, or by title in
 /// apps that don't use it, such as Chromium browsers.
 public enum MoveTabMenuItem {
-    public static let identifier = "moveTabToNewWindow:"
+    /// AppKit's and Safari's.
+    public static let identifiers: Set<String> = ["moveTabToNewWindow:", "MoveTabToNewWindow"]
     /// The item's title in the languages Spacetile knows, for apps without the identifier.
     public static let titles: Set<String> = [
         "Move Tab to New Window", "Tab in neues Fenster bewegen", "Déplacer l’onglet vers une nouvelle fenêtre",
@@ -91,7 +92,7 @@ public enum MoveTabMenuItem {
     ]
 
     public static func matches(identifier: String?, title: String?) -> Bool {
-        identifier == Self.identifier || title.map(titles.contains) == true
+        identifier.map(identifiers.contains) == true || title.map(titles.contains) == true
     }
 }
 

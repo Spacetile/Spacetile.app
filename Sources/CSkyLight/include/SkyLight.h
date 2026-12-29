@@ -17,6 +17,8 @@ extern CFArrayRef SLSCopySpacesForWindows(CGSConnectionID cid, int selector, CFA
 extern CGError CGSGetSymbolicHotKeyValue(CGSSymbolicHotKey hotKey, uint16_t *outKeyEquivalent, CGKeyCode *outVirtualKeyCode, uint32_t *outModifiers);
 extern bool CGSIsSymbolicHotKeyEnabled(CGSSymbolicHotKey hotKey);
 extern CGError CGSSetSymbolicHotKeyEnabled(CGSSymbolicHotKey hotKey, bool enabled);
+// Whether a window is in the stacking order, on any Space.
+extern CGError SLSWindowIsOrderedIn(CGSConnectionID cid, uint32_t windowID, uint8_t *ordered);
 // Binds every window of a process to a Space and moves them there; Space 0 drops the binding and
 // leaves the windows where they are. Verified on macOS 27.3.
 extern CGError SLSProcessAssignToSpace(CGSConnectionID cid, pid_t pid, uint64_t spaceID);

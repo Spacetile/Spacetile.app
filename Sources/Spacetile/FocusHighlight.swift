@@ -19,6 +19,10 @@ final class FocusHighlight {
     /// Nothing is drawn while tiling is paused.
     var isSuspended = false { didSet { if isSuspended != oldValue { update() } } }
 
+    /// Between leaving a Desktop and arriving on the next. The panels are on every Space, so they'd
+    /// show over the new Desktop where the old window was.
+    var isSwitching = false
+
     static let borderWidth: CGFloat = 4
     /// Roughly a Tahoe window's corner, as `Overlay` uses, so the outline hugs the window.
     static let cornerRadius: CGFloat = 16
@@ -58,6 +62,14 @@ final class FocusHighlight {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
+    /// Hides at once if the marked window is in `area`, whose Space is about to change.
+    func leave(_ area: CGRect) {
+        guard isShowing, let frame = target?.frame, area.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return }
+        isSwitching = true
+        hide()
+        CATransaction.flush()
+    }
+
     private func update() {
         let wanted = isActive ? target : nil
         if wanted?.id != watched { watch(wanted) }
@@ -65,7 +77,7 @@ final class FocusHighlight {
     }
 
     private func refresh() {
-        guard isActive, let target, target.pid != getpid(), let frame = target.frame, frame.width > 0, frame.height > 0,
+        guard isActive, !isSwitching, let target, target.pid != getpid(), let frame = target.frame, frame.width > 0, frame.height > 0,
               target.element.value(of: kAXMinimizedAttribute) != true, !FullScreen.isOn(target),
               Self.isOnScreen(target.id) else { return hide() }
         let primaryHeight = NSScreen.screens[0].frame.height

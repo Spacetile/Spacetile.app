@@ -206,6 +206,12 @@ final class WindowManager {
         }
         highlight.isSuspended = isPaused
         connectWindowMover()
+        Spaces.willSwitch = { [unowned self] area in highlight.leave(area) }
+        Spaces.didSwitch = { [unowned self] in
+            guard highlight.isSwitching else { return }
+            highlight.isSwitching = false
+            highlight.follow(focusedWindow())
+        }
         // A hung app must not freeze tiling for everyone else
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
         // Forgets a last profile deleted or renamed while Spacetile wasn't running
@@ -607,7 +613,7 @@ final class WindowManager {
         WindowMover.releaseHeldWindow()
         WindowMover.windows = { [unowned self] in
             let desktops = Spaces.desktops
-            return allWindowsWithBounds().map { .init(id: $0.id, app: $0.pid, space: desktops.real($0.space)) }
+            return allWindowsWithBounds(attached: true).map { .init(id: $0.id, app: $0.pid, space: desktops.real($0.space)) }
         }
         WindowMover.place = { [unowned self] id, frame in windows[id]?.setFrame(frame) }
         WindowMover.layOut = { [unowned self] space in apply(space) }
@@ -647,7 +653,8 @@ final class WindowManager {
             return startTabSend()
         }
         let item = AXUIElement.menuItem(of: focused.pid, matching: MoveTabMenuItem.matches)
-        guard let item, item.value(of: kAXEnabledAttribute) as Bool? != false, focused.hasTabs else {
+        // Whether the item is enabled says nothing: Safari's reads disabled until its menu is opened
+        guard let item, focused.showsSeveralTabs else {
             log.notice("send tab: \(focused.appName, privacy: .public) has one tab here, sending the window")
             sendWhole(focused, to: target, from: space, follow: follow)
             return startTabSend()
@@ -1084,8 +1091,10 @@ final class WindowManager {
     }
 
     /// As `allWindows`, front to back, with each window's bounds and owner. Windows in full-screen
-    /// apps' Spaces too, with `fullScreen`.
-    private func allWindowsWithBounds(fullScreen: Bool = false) -> [(id: WindowID, app: String, space: Spaces.ID, bounds: CGRect, pid: pid_t)] {
+    /// apps' Spaces too, with `fullScreen`. `attached` adds the sheets, popovers and dialogs that are
+    /// windows to the window server but never tiles; on Desktops not shown since launch they can't
+    /// be told apart, and are always in.
+    private func allWindowsWithBounds(fullScreen: Bool = false, attached: Bool = false) -> [(id: WindowID, app: String, space: Spaces.ID, bounds: CGRect, pid: pid_t)] {
         let current = Spaces.desktops
         let desktops = Set(fullScreen ? current.displays.flatMap(\.order) : current.allSpaces)
         let displays = Self.displayBounds()
@@ -1101,7 +1110,11 @@ final class WindowManager {
                   bounds.width >= 100, bounds.height >= 100, Self.mostlyOnScreen(bounds, displays),
                   let space = Spaces.space(of: id, bounds: bounds), desktops.contains(space),
                   // A full-screen Space also holds the app's toolbar strips and helpers: keep its tiles
-                  current.tiles(of: space)?.windows.contains(id) ?? true else { return nil }
+                  current.tiles(of: space)?.windows.contains(id) ?? true,
+                  // Tracked ones count even off screen: minimised, or their app hidden
+                  windows[id] != nil || ((attached || !settledSpaces.contains(space) || current.isFullScreen(space))
+                      // Some apps keep a closed window, such as a welcome sheet, off screen but on its Space
+                      && (Spaces.isOrderedIn(id) || app.isHidden)) else { return nil }
             return (id, bundleID, space, bounds, pid)
         }
     }
@@ -1728,6 +1741,7 @@ final class WindowManager {
         if !kept.isEmpty {
             for space in layouts.keys where !desktops.visible.contains(space) && desktops.display(of: space) != nil { apply(space) }
         }
+        highlight.isSwitching = false
         highlight.follow(focusedWindow())
         publishStatus()
     }
@@ -1878,7 +1892,7 @@ final class WindowManager {
         // Spanning Desktops share one label across displays
         let label = spaceRules.label(forDesktop: number, on: desktops.spansDisplays ? nil : desktops.active?.identity.signature)
         if Date().timeIntervalSince(occupancy.at) > 0.5 {
-            let used = Set(allWindows().map(\.space))
+            let used = Set(allWindowsWithBounds(fullScreen: true, attached: true).map(\.space))
             occupancy = (order.map(used.contains), Date())
         }
         let layout = layouts[current]

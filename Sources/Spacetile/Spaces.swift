@@ -128,6 +128,13 @@ enum Spaces {
         return display.spaces.contains(id) ? id : real
     }
 
+    /// Whether the window is in the window server's stacking order, on whichever Space. One an app has
+    /// closed but kept isn't.
+    static func isOrderedIn(_ window: WindowID) -> Bool {
+        var ordered: UInt8 = 0
+        return SLSWindowIsOrderedIn(connection, window, &ordered) != .success || ordered != 0
+    }
+
     /// The Space the window server has the window on, or nil for windows on every Space or none.
     static func realSpace(of window: WindowID) -> ID? {
         let spaces = SLSCopySpacesForWindows(connection, 0x7, [window] as CFArray)?.takeRetainedValue() as? [ID] ?? []
@@ -216,6 +223,10 @@ extension Spaces {
         switchTo(next.target, then: next.done)
     }
 
+    /// Called before a switch with the area it changes, and once it's over, whether it landed or not.
+    static var willSwitch: (CGRect) -> Void = { _ in }
+    static var didSwitch: () -> Void = {}
+
     /// Swipes to `target`, then calls `done`, unless `target` is gone, which returns false.
     static func swipe(to target: ID, guarded: Bool, then done: @escaping @MainActor () -> Void) -> Bool {
         switchGeneration += 1
@@ -235,8 +246,10 @@ extension Spaces {
         let interval = signposter.beginInterval("Switch Space")
         let done = {
             signposter.endInterval("Switch Space", interval)
+            didSwitch()
             done()
         }
+        willSwitch(desktops.spansDisplays ? .infinite : display.frame)
         for _ in 0..<steps { Swipe.post(right: right, velocity: 2000 * Double(steps)) }
         waitFor(target, timeout: 0.3) { arrived in
             // A newer switch took over: stepping on from here would add to its steps
