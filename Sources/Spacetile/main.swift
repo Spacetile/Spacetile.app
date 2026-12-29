@@ -85,14 +85,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Opening Spacetile again from Finder, Spotlight or Raycast shows Settings, so the app stays
-    /// reachable when macOS hides its menu-bar item. Not just after a Focus loaded a profile: macOS
-    /// 27.3 has been seen reopening the app then, with nobody asking for it.
+    /// reachable when macOS hides its menu-bar item. Not when a Focus with Spacetile's filter turns
+    /// on or off: macOS 27.3's Shortcuts service then reopens the app in the background, before or
+    /// after it runs the filter.
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
-        let sender = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr))?.int32Value
-        let name = sender.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier } ?? "unknown"
-        let ignored = FocusFilterRouter.justLoaded
-        log.notice("reopened by pid \(sender ?? 0) \(name, privacy: .public)\(ignored ? ", ignored: a Focus just loaded a profile" : "", privacy: .public)")
-        if !ignored { openSettings() }
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let sender = event?.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr))?.int32Value ?? 0
+        var buffer = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
+        let length = max(0, Int(proc_pidpath(sender, &buffer, UInt32(buffer.count))))
+        let path = String(decoding: buffer.prefix(length), as: UTF8.self)
+        // Undocumented: 1 in reopens that bring the app forward, missing from the Focus one
+        let comesForward = event?.paramDescriptor(forKeyword: AEKeyword(0x6161_7064))?.booleanValue == true // 'aapd'
+        let isFocus = path.hasSuffix("/siriactionsd") && !comesForward
+        log.notice("reopened by \(path, privacy: .public) (\(sender)), comes forward: \(comesForward)\(isFocus ? ", ignored" : "", privacy: .public)")
+        if !isFocus { openSettings() }
         return false
     }
 

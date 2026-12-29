@@ -1542,6 +1542,8 @@ final class WindowManager {
                 NSWorkspace.shared.open(items, withApplicationAt: url, configuration: configuration)
             }
         }
+        // Another profile may have hidden them, and a hidden app's tile stays empty
+        for app in running where app.isHidden && profile.launchedApps.contains(app.bundleIdentifier ?? "") { app.unhide() }
         let unlisted = Self.unlistedApps(for: profile)
         if profile.quitUnlisted == true, !unlisted.isEmpty {
             if QuitConfirmation.confirm(unlisted, for: profile) { unlisted.forEach { $0.terminate() } }
